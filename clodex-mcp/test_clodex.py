@@ -284,6 +284,8 @@ class TestAskAgent(Base):
         self.assertEqual(calls[0][1]["cwd"], A.WORKDIR)
         self.assertIn("говори кратко", calls[0][0][calls[0][0].index("--append-system-prompt") + 1])
         self.assertNotIn("Bash", " ".join(c for c in calls[0][0] if c.startswith("Bash(rm")))
+        self.assertIn("Read(//root/doctor-stats/installs.json)", calls[0][0])            # колонка видит установки «Доктора»
+        self.assertFalse([c for c in calls[0][0] if "doctor-stats" in c and ("errors" in c or "logs" in c or "**" in c)])
         with self.assertRaises(GuardError):
             T.ask_agent("", run=fake)
 

@@ -808,6 +808,10 @@ CLAUDE_BIN = os.environ.get("CLODEX_CLAUDE") or "/root/.local/bin/claude"
 AGENT_MODEL = os.environ.get("CLODEX_AGENT_MODEL") or "claude-opus-5-5"
 AGENT_EFFORT = os.environ.get("CLODEX_AGENT_EFFORT") or "low"
 AGENT_STATE = os.path.join(LOG_DIR, "speaker-agent.json")       # разговор колонки → сессия Claude (для --resume)
+# Статистика программы-доктора (bot/doctor_stats.py): колонке — только чтение установок и подписей устройств.
+# errors.jsonl, reports.json и logs/ не открываем: туда пишет открытый адрес, чужой текст мог бы стать командой агенту.
+DOCTOR_DATA = os.environ.get("DOCTOR_DATA") or "/root/doctor-stats"
+DOCTOR_READ = ("installs.json", "labels.json")
 VOICE_SYS = ("Ты отвечаешь __ИМЯ_Д__ голосом через колонку: твой ответ голосовая модель перескажет вслух. "
              "Отвечай коротко, 1–3 фразы, обычной речью: без списков, таблиц, ссылок, разметки, номеров задач. "
              "Делай ровно то, о чём спросили, за наименьшее число шагов; триггеры начала разговора из правил базы "
@@ -834,6 +838,7 @@ def ask_agent(question, conversation="", instructions="", run=None):
         cmd = [CLAUDE_BIN, "-p", question, "--output-format", "json", "--model", AGENT_MODEL, "--effort", AGENT_EFFORT,
                "--permission-mode", "default", "--append-system-prompt", VOICE_SYS + ("\n\n" + instructions if instructions else ""),
                "--allowedTools", f"Read(/{W}/**)", f"Edit(/{W}/**)", f"Read(/{C}/**)", "Glob", "Grep", "WebSearch", "WebFetch"]
+        cmd += [f"Read(/{DOCTOR_DATA}/{n})" for n in DOCTOR_READ]
         try:
             cmd += [f"Bash({c})" for c in _pults().bash_commands()]
             before = _pults().snapshot()
