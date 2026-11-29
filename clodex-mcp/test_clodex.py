@@ -75,6 +75,9 @@ class TestAccess(Base):
                 A.resolve(p, write=True)
         A.resolve("06_Загрузки/01_От агента/новый.md", write=True)
         A.resolve("03_Проекты/04_Агент/CLAUDE.md", write=True)   # CLAUDE.md проекта править можно
+        for p in ("03_Проекты/04_Агент/AGENTS.md", "03_Проекты/04_Агент/.машина.md"):   # а эти — нигде
+            with self.assertRaises(GuardError, msg=p):
+                A.resolve(p, write=True)
 
 
 class TestTools(Base):
@@ -261,6 +264,35 @@ class TestTaskCommands(Base):
         self.assertIn("Проверить отчёт по терминалам", self.txt(os.path.join(WORK, "01_Главный контекст/05_Задачи/02_Рабочие.md")))
 
 
+class TestRulesNotice(Base):
+    run_ = staticmethod(lambda: (True, ["ok"]))
+
+    def test_project_rules_edit_notifies(self):
+        sent = []
+        orig = T.tg_api
+        T.tg_api = lambda m, f, files=None: sent.append(f["text"])
+        try:
+            T.edit("03_Проекты/04_Агент/CLAUDE.md", "правила проекта", "правила проекта\nновый факт", run=self.run_)
+            T.edit("06_Загрузки/01_От агента/заметка.md", "x", "y", run=self.run_) if os.path.exists(
+                os.path.join(WORK, "06_Загрузки/01_От агента/заметка.md")) else None
+        finally:
+            T.tg_api = orig
+        self.assertEqual(len(sent), 1)
+        self.assertIn("03_Проекты/04_Агент/CLAUDE.md", sent[0])
+        self.assertIn("+новый факт", sent[0])
+
+    def test_notice_failure_keeps_edit(self):
+        orig = T.tg_api
+        def boom(*a, **k):
+            raise GuardError("нет сети")
+        T.tg_api = boom
+        try:
+            T.edit("03_Проекты/04_Агент/CLAUDE.md", "правила проекта", "правила проекта 2", run=self.run_)
+        finally:
+            T.tg_api = orig
+        self.assertIn("правила проекта 2", open(os.path.join(WORK, "03_Проекты/04_Агент/CLAUDE.md"), encoding="utf-8").read())
+
+
 class TestAskAgent(Base):
     def test_ask_agent_resume_and_env(self):
         calls = []
@@ -285,6 +317,8 @@ class TestAskAgent(Base):
         self.assertIn("говори кратко", calls[0][0][calls[0][0].index("--append-system-prompt") + 1])
         self.assertNotIn("Bash", " ".join(c for c in calls[0][0] if c.startswith("Bash(rm")))
         self.assertIn("Read(//root/doctor-stats/installs.json)", calls[0][0])            # колонка видит установки «Доктора»
+        dis = calls[0][0][calls[0][0].index("--disallowedTools") + 1:]
+        self.assertIn(f"Edit(/{A.WORKDIR}/CLAUDE.md)", dis)                              # корневые правила колонке закрыты
         self.assertFalse([c for c in calls[0][0] if "doctor-stats" in c and ("errors" in c or "logs" in c or "**" in c)])
         with self.assertRaises(GuardError):
             T.ask_agent("", run=fake)

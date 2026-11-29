@@ -862,10 +862,16 @@ def system_status(chat):
         log("status send error", e)
 
 
+def private_owner(chat, uid):
+    """Бот отвечает только владельцу и только в личном чате: в группе ответы (личные данные) увидели бы все участники."""
+    return uid in ALLOWED and (chat or {}).get("type") == "private" and (chat or {}).get("id") == uid
+
+
 def handle_callback(cb):
     """Нажатие кнопки под ответом."""
-    if cb.get("from", {}).get("id") not in ALLOWED:
-        return log("ignored callback", cb.get("from", {}).get("id"))
+    uid = cb.get("from", {}).get("id")
+    if not private_owner((cb.get("message") or {}).get("chat"), uid):
+        return log("ignored callback", uid)
     try:
         api("answerCallbackQuery", {"callback_query_id": cb["id"]}, timeout=10)
     except Exception as e:
@@ -1056,8 +1062,8 @@ def unknown_prompt(msg, caption):
 def handle(msg):
     chat = msg["chat"]["id"]
     uid = msg.get("from", {}).get("id")
-    if uid not in ALLOWED:
-        log("ignored user", uid, msg.get("from", {}).get("username"))
+    if not private_owner(msg.get("chat"), uid):
+        log("ignored", msg.get("chat", {}).get("type"), uid, msg.get("from", {}).get("username"))
         return
     text = msg.get("text") or ""
     caption = msg.get("caption") or ""

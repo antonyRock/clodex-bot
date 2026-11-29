@@ -17,6 +17,8 @@ BLOCKED_PARTS = {"10_Документы", "06_Доступы"}            # лю
 BLOCKED_NAMES = {"Доступы.md"}
 SECRET_HINTS = (".env", ".pem", ".key", "secret", "token", "id_rsa", "password", "пароль")
 PROTECTED_ROOT = {"CLAUDE.md", "AGENTS.md", ".машина.md", ".stignore", ".stfolder"}   # писать нельзя
+PROTECTED_ANY = {"AGENTS.md", ".машина.md"}   # писать нельзя на любом уровне (CLAUDE.md проекта — можно, с уведомлением владельцу)
+RULES_NAME = "CLAUDE.md"                      # правка правил проекта → сообщение владельцу в Telegram (clodex_tools.rules_notice)
 NO_WRITE_EXT = {".py", ".sh", ".bash", ".zsh", ".command", ".service", ".timer", ".plist",
                 ".pkl", ".so", ".dylib", ".app", ".exe", ".bat", ".cmd", ".ps1", ".pyc"}
 MAX_WRITE = 1_000_000
@@ -62,6 +64,8 @@ def resolve(p, write=False):
         raise GuardError("Файл похож на ключ или пароль — закрыт для приложений.")
     if write:
         if root == WORKDIR and len(comps) == 1 and name in PROTECTED_ROOT:
+            raise GuardError(f"{name} меняется только через агента в VS Code (правила и настройки).")
+        if name in PROTECTED_ANY:
             raise GuardError(f"{name} меняется только через агента в VS Code (правила и настройки).")
         if os.path.splitext(low)[1] in NO_WRITE_EXT:
             raise GuardError("Скрипты и службы через приложение не пишутся: их меняет агент в VS Code.")

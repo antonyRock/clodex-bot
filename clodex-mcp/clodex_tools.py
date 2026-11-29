@@ -410,12 +410,33 @@ def atomic_write(real, text):
     os.replace(tmp, real)
 
 
+def rules_notice(real, old_text, new_text, who="приложение"):
+    """Правка правил проекта (CLAUDE.md) не через Mac → сообщение владельцу: что за файл и что изменилось.
+    Подложенная правка (чужой текст с сайта или из письма) видна сразу. Ошибка отправки правку не отменяет."""
+    if os.path.basename(real) != A.RULES_NAME or old_text == new_text:
+        return False
+    import difflib
+    diff = [l for l in difflib.unified_diff((old_text or "").splitlines(), (new_text or "").splitlines(), lineterm="", n=0)
+            if l[:1] in "+-" and not l.startswith(("+++", "---"))]
+    body = "\n".join(diff) or "(без видимых изменений)"
+    if len(body) > 3000:
+        body = body[:3000] + "\n…"
+    text = f"📝 Изменены правила проекта ({who}): {A.rel(real)}\n\n{body}\n\nНе вы просили — скажите агенту на Mac «откати правку правил»: копия в mcp-backup."
+    try:
+        tg_api("sendMessage", {"chat_id": TG_CHAT, "text": text[:4000]})
+        return True
+    except Exception as e:  # noqa: BLE001
+        calllog(op="rules_notice_error", path=A.rel(real), error=str(e)[:200])
+        return False
+
+
 def commit(real, old_text, new_text, what, run=None):
     if len(new_text.encode("utf-8")) > A.MAX_WRITE:
         raise GuardError("Файл получится больше 1 МБ — так много через приложение не пишем.")
     backup(real)
     atomic_write(real, new_text)
     calllog(op="write", path=A.rel(real), before=sha(old_text) if old_text is not None else None, after=sha(new_text))
+    rules_notice(real, old_text, new_text)
     return f"✅ {what}: {A.rel(real)}" + post_write(real, run=run)
 
 
@@ -822,6 +843,20 @@ SECRET_ENV = ("TG_TOKEN", "MAIL_PASS", "MAIL_USER", "YA_PASS", "APPLE_PASS", "GI
               "CLODEX_JWT_KEY", "CLODEX_STORE_KEY", "CLODEX_SPEAKER_TOKEN")
 
 
+def _rules_snapshot():
+    """Тексты всех CLAUDE.md в базе (кроме служебных папок с точкой): до и после ответа колонки."""
+    out = {}
+    for d, dirs, files in os.walk(A.WORKDIR):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]
+        if A.RULES_NAME in files:
+            f = os.path.join(d, A.RULES_NAME)
+            try:
+                out[f] = open(f, encoding="utf-8").read()
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
 def ask_agent(question, conversation="", instructions="", run=None):
     """Вопрос колонки агенту Claude Code в папке базы. Один разговор колонки = одна сессия Claude (агент помнит контекст)."""
     question = (question or "").strip()
@@ -839,6 +874,9 @@ def ask_agent(question, conversation="", instructions="", run=None):
                "--permission-mode", "default", "--append-system-prompt", VOICE_SYS + ("\n\n" + instructions if instructions else ""),
                "--allowedTools", f"Read(/{W}/**)", f"Edit(/{W}/**)", f"Read(/{C}/**)", "Glob", "Grep", "WebSearch", "WebFetch"]
         cmd += [f"Read(/{DOCTOR_DATA}/{n})" for n in DOCTOR_READ]
+        cmd += ["--disallowedTools", f"Edit(/{W}/CLAUDE.md)", f"Edit(/{W}/AGENTS.md)", f"Edit(/{W}/**/AGENTS.md)",
+                f"Edit(/{W}/.машина.md)", f"Edit(/{W}/.stignore)"]
+        rules_before = _rules_snapshot()
         try:
             cmd += [f"Bash({c})" for c in _pults().bash_commands()]
             before = _pults().snapshot()
@@ -866,6 +904,13 @@ def ask_agent(question, conversation="", instructions="", run=None):
             atomic_write(AGENT_STATE, json.dumps(state, ensure_ascii=False))
         calllog(op="ask_agent", conv=conv, seconds=round(time.time() - t0, 1), turns=d.get("num_turns"))
         answer = (d.get("result") or "").strip() or "Агент ответил пусто."
+        try:
+            after = _rules_snapshot()
+            for f in sorted(set(rules_before) | set(after)):
+                if rules_before.get(f) != after.get(f):
+                    rules_notice(f, rules_before.get(f), after.get(f) or "", who="колонка")
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if before is not None and _pults().snapshot() != before:    # агент правил дела — пересобрать пульты, как бот
                 rebuild(wait=5)
