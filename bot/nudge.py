@@ -5,7 +5,7 @@
 Выходные — только личные. Одну и ту же задачу не повторяет 14 дней. Без ИИ — токены не тратит.
 Ответ на сообщение бот разносит по базе (bot.py, with_nudge; данные — nudge_last.json).
 Запуск: nudge.py — отправить; nudge.py print — показать, ничего не отправлять и не запоминать."""
-import json, os, random, sys, urllib.parse, urllib.request
+import html, json, os, random, re, sys, urllib.parse, urllib.request
 from datetime import date, datetime, timedelta
 
 sys.path.insert(0, "/root/tg-bot")
@@ -46,17 +46,37 @@ def pick():
     return min(pool, key=lambda t: asked.get(t["id"], "")), asked
 
 
+# метки источника из базы — «(слова …, 2026-11-19)», «(обзоры 2026, вывод агента)»: в вопросе они только мешают читать
+SRC_LABEL = re.compile(r"\s*\([^()]*(?:\d{4}-\d{2}-\d{2}|вывод агента|не проверено)[^()]*\)")
+SENTENCE = re.compile(r"(?<=[.!?…])\s+(?=[«\"A-ZА-ЯЁ])")
+FIELDS = (("зачем", "📌", "Зачем"), ("дальше", "➡️", "Дальше"), ("заметка", "📝", "Что известно"))
+
+
+def clean(s):
+    return SRC_LABEL.sub("", s).strip()
+
+
 def text_of(t):
+    """Карточка: у каждого поля значок и жирная подпись, между полями пустая строка,
+    длинная заметка — пунктами по предложениям (вариант 1, выбор владельца 2026-11-29)."""
+    e = html.escape
     names = {c: p["name"] for c, p in registry().load_projects().items()} if t["project"] else {}
-    lines = ["🤔 Вопрос дня", "", t["title"]]
+    blocks = ["🤔 <b>Вопрос дня</b>"]
     if t["project"]:
-        lines.append(f"Проект: {names.get(t['project'], t['project'])}")
-    for k in ("зачем", "дальше", "заметка"):
-        if t["extra"].get(k):
-            lines.append(f"{k.capitalize()}: {t['extra'][k]}")
-    lines += ["", "Ответь на это сообщение (можно голосом): «сделано», «перенеси на пятницу», "
-              "«не актуально» или просто расскажи, что знаешь, — запишу."]
-    return "\n".join(lines)
+        blocks.append(f"📁 <b>{e(clean(names.get(t['project'], t['project'])))}</b>")
+    blocks.append(f"🎯 <b>Задача:</b> {e(clean(t['title']))}")
+    for key, icon, label in FIELDS:
+        val = clean(t["extra"].get(key) or "")
+        if not val:
+            continue
+        parts = [x.strip() for x in SENTENCE.split(val) if x.strip()]
+        if len(parts) > 1:
+            blocks.append(f"{icon} <b>{label}:</b>\n" + "\n".join(f"• {e(x)}" for x in parts))
+        else:
+            blocks.append(f"{icon} <b>{label}:</b> {e(val)}")
+    blocks.append("↩️ <i>Ответь, можно голосом: сделано · перенеси на пятницу · не актуально · "
+                  "или расскажи, что знаешь</i>")
+    return "\n\n".join(blocks)
 
 
 if __name__ == "__main__":
