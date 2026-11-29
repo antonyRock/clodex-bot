@@ -51,6 +51,11 @@ def setup_mcp(reinstall):
         run("systemctl", "restart", "clodex-mcp")
     else:
         print("MCP: нет /root/.config/clodex-mcp.env — служба clodex-mcp не запущена (ждёт ключей).")
+    if os.path.exists("/root/.config/clodex-tasks.env"):    # узкий вход для запланированных задач (тот же код базы)
+        run("systemctl", "enable", "clodex-tasks")
+        run("systemctl", "restart", "clodex-tasks")
+    else:
+        print("MCP: нет /root/.config/clodex-tasks.env — служба clodex-tasks не запущена (ждёт ключа).")
 
 
 def main():
@@ -116,7 +121,7 @@ def main():
         run("systemctl", "reload", "nginx")
     if "auth" in parts:
         run("systemctl", "restart", "brain-auth")
-    if "clodex-mcp" in parts or any(rel.endswith("clodex-mcp.service") for rel, _ in changes):
+    if "clodex-mcp" in parts or any(rel.endswith(("clodex-mcp.service", "clodex-tasks.service")) for rel, _ in changes):
         setup_mcp(any(rel.startswith("clodex-mcp/requirements") for rel, _ in changes))
     if any(rel.endswith(("health_ingest.py", "health-ingest.service")) for rel, _ in changes):
         run("systemctl", "enable", "health-ingest")

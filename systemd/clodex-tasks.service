@@ -1,0 +1,18 @@
+[Unit]
+Description=MCP Clodex for scheduled tasks (narrow key: one folder + Telegram text)
+After=network-online.target
+Wants=network-online.target
+[Service]
+WorkingDirectory=/root/clodex-mcp
+# только ключ этого входа и Telegram; почты, GitHub и входа Claude здесь нет
+EnvironmentFile=/root/.config/clodex-tasks.env
+EnvironmentFile=/root/.config/tg-bot.env
+Environment=HOME=/root
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/root/clodex-mcp/venv/bin/python /root/clodex-mcp/clodex_tasks_server.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target

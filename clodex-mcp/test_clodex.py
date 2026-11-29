@@ -264,6 +264,27 @@ class TestTaskCommands(Base):
         self.assertIn("Проверить отчёт по терминалам", self.txt(os.path.join(WORK, "01_Главный контекст/05_Задачи/02_Рабочие.md")))
 
 
+class TestTasksScope(Base):
+    """Узкий ключ для запланированных задач: только папка календаря, только текст в Telegram."""
+
+    def test_scope(self):
+        import clodex_tasks_server as S
+        put("03_Проекты/05_ТБанк/14_Payment Events/Пульт Payment Events v1.html", "const EVENTS = [];")
+        ok = "03_Проекты/05_ТБанк/14_Payment Events/Пульт Payment Events v1.html"
+        self.assertEqual(S.scoped(ok), ok)
+        self.assertEqual(S.scoped(ok, write=True), ok)
+        self.assertEqual(S.scoped("03_Проекты/05_ТБанк/14_Payment Events"), "03_Проекты/05_ТБанк/14_Payment Events")
+        for p in ("", "01_Главный контекст/01_Кто.md", "03_Проекты/04_Агент/файл.md", "03_Проекты/05_ТБанк/14_Payment Events/../../04_Агент/файл.md",
+                  "03_Проекты/05_ТБанк/14_Payment Events Копия/x.md", os.path.join(CACHE, "переписка.txt"),
+                  "04_Системные файлы/06_Доступы/Доступы.md", "CLAUDE.md", "/etc/passwd"):
+            with self.assertRaises(GuardError, msg=p):
+                S.scoped(p)
+        with self.assertRaises(GuardError):
+            S.scoped("03_Проекты/05_ТБанк/14_Payment Events/скрипт.py", write=True)     # общие запреты действуют
+        with self.assertRaises(GuardError):
+            S.telegram_text("текст", file="01_Главный контекст/01_Кто.md")
+
+
 class TestRulesNotice(Base):
     run_ = staticmethod(lambda: (True, ["ok"]))
 
