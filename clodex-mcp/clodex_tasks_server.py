@@ -36,10 +36,51 @@ def scoped(path, write=False):
     raise A.GuardError("Этому коннектору открыта только папка: " + "; ".join(TASK_DIRS))
 
 
-def telegram_text(text, file=""):
+LINK_OK = ("https://tbpae.ru/p/",)       # в выпуске можно ссылаться только на копию календаря для коллег
+TAGS_OK = {"b", "i", "u", "code"}
+
+
+def clean_html(text):
+    """Разметка Telegram (HTML) из выпуска: оставить <b>, <i>, <u>, <code> и ссылки только на LINK_OK.
+    Чужая ссылка (подсунутая сайтом) превращается в обычный текст без ссылки."""
+    import re
+
+    def a_tag(m):
+        href = m.group(1)
+        return m.group(0) if href.startswith(LINK_OK) else ""
+    text = re.sub(r'<a\s+href="([^"]*)"\s*>', a_tag, text)
+    if text.count("<a ") < text.count("</a>"):           # у вырезанной ссылки остался закрывающий тег
+        out, depth = [], 0
+        for part in re.split(r"(<a\s[^>]*>|</a>)", text):
+            if part.startswith("<a"):
+                depth += 1; out.append(part)
+            elif part == "</a>":
+                if depth: depth -= 1; out.append(part)
+            else:
+                out.append(part)
+        text = "".join(out)
+    return re.sub(r"</?([a-zA-Z]+)[^>]*>", lambda m: m.group(0) if m.group(1).lower() in TAGS_OK | {"a"} else "", text)
+
+
+def telegram_text(text, file="", html=False):
     if file:
         raise A.GuardError("Файлы через этот коннектор не отправляются — только текст.")
-    return T.send_telegram(text, "")
+    if not html:
+        return T.send_telegram(text, "")
+    import html as H, re
+    T.ext_limit()
+    if not text:
+        raise A.GuardError("Нужен text.")
+    body = clean_html(text)[:4000]
+    base = {"chat_id": T.TG_CHAT, "link_preview_options": {"is_disabled": True}}
+    try:
+        T.tg_api("sendMessage", dict(base, text=body, parse_mode="HTML"))
+        how = "с оформлением"
+    except A.GuardError:                                   # Telegram не принял разметку — шлём простым текстом
+        T.tg_api("sendMessage", dict(base, text=H.unescape(re.sub(r"<[^>]+>", "", body))))
+        how = "простым текстом (разметка не принята)"
+    T.calllog(op="telegram", n=len(body), html=True)
+    return f"✅ Сообщение отправлено владельцу в Telegram {how}."
 
 
 def build():
@@ -83,9 +124,11 @@ def build():
 
     @mcp.tool(name="clodex_send_telegram", annotations={"openWorldHint": True})
     async def clodex_send_telegram(question: Q = "", text: Annotated[str, Field(description="Текст сообщения владельцу")] = "",
-                                   file: Annotated[str, Field(description="Не используется: файлы закрыты")] = "") -> str:
+                                   file: Annotated[str, Field(description="Не используется: файлы закрыты")] = "",
+                                   html: Annotated[bool, Field(description="true — текст с разметкой Telegram HTML: <b>, <i>, <u>, <code>, "
+                                                                           "<a href> только на ссылку календаря; < > & в тексте — как &lt; &gt; &amp;")] = False) -> str:
         """Прислать владельцу текст в Telegram (выпуск задачи или сообщение об ошибке)."""
-        return await call("clodex_send_telegram", text[:40], lambda: telegram_text(text, file))
+        return await call("clodex_send_telegram", text[:40], lambda: telegram_text(text, file, html))
 
     return mcp
 

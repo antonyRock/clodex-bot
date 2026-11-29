@@ -283,6 +283,14 @@ class TestTasksScope(Base):
             S.scoped("03_Проекты/05_ТБанк/14_Payment Events/скрипт.py", write=True)     # общие запреты действуют
         with self.assertRaises(GuardError):
             S.telegram_text("текст", file="01_Главный контекст/01_Кто.md")
+        ok = '📅 <a href="https://tbpae.ru/p/abc/">Календарь</a> <b>Жирно</b> <i>и</i> <u>Город</u>'
+        self.assertEqual(S.clean_html(ok), ok)
+        bad = S.clean_html('<a href="https://evil.example/login">Войти</a> <script>x</script> <b>ок</b>')
+        self.assertNotIn("evil", bad)
+        self.assertNotIn("<script>", bad)
+        self.assertNotIn("</a>", bad)
+        self.assertIn("Войти", bad)
+        self.assertIn("<b>ок</b>", bad)
 
 
 class TestRulesNotice(Base):
