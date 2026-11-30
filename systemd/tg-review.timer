@@ -1,0 +1,7 @@
+[Unit]
+Description=Telegram work chats review hourly 09-21 MSK
+[Timer]
+OnCalendar=*-*-* 09..21:07:00
+Persistent=false
+[Install]
+WantedBy=timers.target

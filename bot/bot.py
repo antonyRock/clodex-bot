@@ -821,6 +821,33 @@ def with_nudge(msg, text):
             "Если сообщение не про эту задачу — просто ответь на него.]\n\n") + text
 
 
+TG_TASKS_LAST = "/root/Claude_кэш/tg-live/review_last.json"   # пишет /root/tg-reader/review.py после «Поставить задачи?»
+
+
+def with_tgtasks(msg, text):
+    """Ответ на «Поставить задачи?» из разбора рабочих чатов Telegram: реплай или короткое «да / 1 и 3 / нет» в течение 3 часов."""
+    try:
+        b = json.load(open(TG_TASKS_LAST, encoding="utf-8"))
+    except Exception:
+        return text
+    reply = (msg.get("reply_to_message") or {}).get("message_id") == b.get("message_id")
+    try:
+        recent = datetime.now() - datetime.fromisoformat(b["sent"]) < timedelta(hours=3)
+    except Exception:
+        recent = False
+    short = re.match(r"\s*(да|нет|все|ставь|\d{1,2}([\s,и]+\d{1,2})*)\b", text, re.I)
+    if not b.get("tasks") or not (reply or (recent and short)):
+        return text
+    items = "\n".join(f"{i}. {t.get('t', '')} — проект: {t.get('project') or 'не указан'}; чат: {t.get('chat') or '?'}; "
+                      f"срок: {t.get('due') or 'нет'}; основание: {t.get('why') or '—'}" for i, t in enumerate(b["tasks"], 1))
+    return (f"[Возможно, это ответ на «Поставить задачи?» из разбора рабочих чатов Telegram ({b['sent']}). Предложено:\n{items}\n"
+            "Если сообщение про них: «да» / «все» — поставь все, номера — только эти, «нет» — ничего. Ставь в "
+            "`01_Главный контекст/05_Задачи/02_Рабочие.md` по правилам `04_Системные файлы/__ФАЙЛ_ПРАВИЛ_ЗАДАЧ__` "
+            "(сначала найди похожую запись и обнови её; срок — только если он есть в предложении; источник — «Telegram, <чат>, <дата>»). "
+            "Проверку задач и пульты бот запустит сам. Ответь коротко, что поставил; задачи называй текстом, без номера. "
+            "Если сообщение не про эти задачи — просто ответь на него.]\n\n") + text
+
+
 def flush_groups():
     while True:
         time.sleep(1)
@@ -1097,7 +1124,7 @@ def handle(msg):
         return send(chat, "Отменил, письмо не отправлено.")
     if text:
         body, target = with_reply(chat, msg, text)
-        return jobs.put((chat, with_nudge(msg, with_brief(msg, body)), target))
+        return jobs.put((chat, with_tgtasks(msg, with_nudge(msg, with_brief(msg, body))), target))
     voice = msg.get("voice") or msg.get("audio") or msg.get("video_note")
     if voice:
         try:
@@ -1114,7 +1141,7 @@ def handle(msg):
             return send(chat, "Голосовое пустое или неразборчивое.")
         send(chat, f"🎙 {said}")
         body, target = with_reply(chat, msg, (caption + "\n" if caption else "") + said)
-        return jobs.put((chat, with_nudge(msg, with_brief(msg, body)), target))
+        return jobs.put((chat, with_tgtasks(msg, with_nudge(msg, with_brief(msg, body))), target))
     fid, name = None, None
     if msg.get("photo"):
         fid = msg["photo"][-1]["file_id"]

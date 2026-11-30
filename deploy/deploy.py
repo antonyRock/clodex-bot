@@ -10,7 +10,7 @@ deploy.py --force    — выложить, даже если файл на се�
 Перед заменой старые файлы копируются в /root/agent-backup/<время>/.
 Откат: git -C <репозиторий> checkout <коммит> && deploy.py --no-pull, затем git checkout main.
 """
-import hashlib, json, os, shutil, subprocess, sys, tempfile, time
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SETTINGS = os.environ.get("AGENT_SETTINGS", "/root/.config/agent-settings.json")
@@ -22,6 +22,7 @@ TARGETS = {                                      # папка репозитор
     "night": "/root/night",
     "bin": "/usr/local/bin",
     "clodex-mcp": "/root/clodex-mcp",
+    "tgread": "/root/tg-reader",
     "nginx": "/etc/nginx/sites-available",
     "systemd": "/etc/systemd/system",
 }
@@ -56,6 +57,20 @@ def setup_mcp(reinstall):
         run("systemctl", "restart", "clodex-tasks")
     else:
         print("MCP: нет /root/.config/clodex-tasks.env — служба clodex-tasks не запущена (ждёт ключа).")
+
+
+def setup_tgread():
+    """Чтение Telegram владельца: окружение с Telethon и таймеры. Таймеры включаются, только когда есть сеанс —
+    его создаёт вход с участием человека (login.py, код из Telegram), код этого не делает."""
+    venv = "/root/tg-reader/venv"
+    if not os.path.exists(venv + "/bin/python"):
+        run(sys.executable, "-m", "venv", venv)
+        run(venv + "/bin/pip", "install", "--quiet", "telethon")
+    if os.path.exists("/root/.telegram-session/owner.session"):
+        for t in ("tg-collect.timer", "tg-review.timer", "tg-evening.timer"):
+            run("systemctl", "enable", "--now", t)
+    else:
+        print("Telegram: нет сеанса /root/.telegram-session/owner.session — таймеры сбора не включены (нужен вход).")
 
 
 def main():
@@ -134,6 +149,8 @@ def main():
         run("systemctl", "enable", "--now", "vpn-stats.timer")   # статистика VPN — только если стоит Xray
     if any(rel.endswith(("ai-news.timer", "ai-news.service")) for rel, _ in changes):
         run("systemctl", "enable", "--now", "ai-news.timer")   # новости ИИ в 11:00
+    if "tgread" in parts or any(re.search(r"tg-(collect|review|evening)\.", rel) for rel, _ in changes):
+        setup_tgread()
     if "bot" in parts or "systemd" in parts:
         run("systemctl", "restart", "tg-bot")   # остальные скрипты запускаются таймерами — подхватят сами
     time.sleep(3)

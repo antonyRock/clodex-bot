@@ -1,0 +1,13 @@
+[Unit]
+Description=Telegram owner: collect work chats and mentions (read-only, no AI)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/root/tg-reader
+EnvironmentFile=/root/.config/tg-bot.env
+Environment=TG_CHAT=__TG_ID__
+Environment=HOME=/root
+UMask=0077
+ExecStart=/root/tg-reader/venv/bin/python /root/tg-reader/collect.py
+TimeoutStartSec=300

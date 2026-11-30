@@ -1,0 +1,14 @@
+[Unit]
+Description=Telegram work chats: evening summary to bot
+After=network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/root/tg-reader
+EnvironmentFile=/root/.config/tg-bot.env
+EnvironmentFile=/root/.config/claude-token
+Environment=TG_CHAT=__TG_ID__
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+ExecStart=/usr/bin/python3 /root/tg-reader/review.py --evening
+TimeoutStartSec=1900
