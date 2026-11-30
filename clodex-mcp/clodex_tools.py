@@ -711,7 +711,7 @@ def summary(text, client="приложение"):
 ARCHIVE = "04_Архив.md"
 OPEN_ST = " /!?~"
 ID_LETTER = {"личные": "Л", "рабочие": "Р", "система": "С"}
-_task_lock = threading.Lock()
+_task_lock = threading.RLock()   # RLock: правка с пульта проверяет дело и закрывает его под одной блокировкой
 
 
 def _words(s):
@@ -896,6 +896,117 @@ def task_add(title, sphere, due="без срока", project="—", who="__ИМ�
             lines[j:j] = block
         rb = _save_many([(real, text or None, "\n".join(lines))], run=run)
     return f"✅ Добавлено дело: {title} · срок {due} · проект {project} (сфера: {sphere})." + rb
+
+
+# ── Правка дел кнопками на пульте Clodex.Work (2026-11-30, вариант «кружок + срок + карточка») ──────────────────
+# Страница шлёт номер дела, действие и то, что она видела (срок, суть, статус). Не совпало с базой — правку не пишем
+# (дело уже поменяли бот или Mac): страница просит обновиться. Пульты пересобираются один раз после серии нажатий.
+class Conflict(GuardError):
+    """Дело в базе уже не то, что видела страница."""
+
+
+RID_RE = re.compile(r"^[ЛРС]-\d{3,}$")
+WEB_STATUS = {"todo": " ", "progress": "/", "blocked": "!", "wait": "?", "paused": "~"}
+WEB_STATUS_BACK = {v: k for k, v in WEB_STATUS.items()}
+_rb_timer, _rb_tlock = None, threading.Lock()
+
+
+def rebuild_later(delay=4.0):
+    """Пересборка пультов через delay секунд после последней правки: десять нажатий подряд — одна пересборка."""
+    global _rb_timer
+    with _rb_tlock:
+        if _rb_timer:
+            _rb_timer.cancel()
+        _rb_timer = threading.Timer(delay, rebuild)
+        _rb_timer.daemon = True
+        _rb_timer.start()
+
+
+def _norm_due(due):
+    due = (due or "").strip()
+    if due in ("", "без срока"):
+        return "без срока"
+    try:
+        date.fromisoformat(due)
+    except ValueError:
+        raise GuardError("Срок — дата ГГГГ-ММ-ДД или «без срока».")
+    return due
+
+
+def _exact_task(rid):
+    """Открытое дело строго по номеру: (файл, текст, строки, блок, поля)."""
+    rid = (rid or "").strip().upper()
+    if not RID_RE.match(rid):
+        raise GuardError("Номер дела — вида Р-035.")
+    for fn in TASK_FILES.values():
+        real = os.path.join(A.WORKDIR, TASK_DIR, fn)
+        if not os.path.isfile(real):
+            continue
+        text = _read_text(real)
+        lines, blocks = _blocks(text)
+        for b in blocks:
+            m = re.match(r"^- \[(.)\] (\S+) · (.*)$", b[2])
+            if not m or m.group(2) != rid:
+                continue
+            if m.group(1) not in OPEN_ST:
+                raise Conflict("Это дело уже закрыто — обновите страницу.")
+            f = m.group(3).split(" · ")
+            if len(f) < 4:
+                raise GuardError("Строка дела не по формату — поправьте в файле дел.")
+            cur = {"status": WEB_STATUS_BACK[m.group(1)], "due": f[0].strip(), "project": f[1],
+                   "title": " · ".join(f[2:-1]), "who": f[-1]}
+            return real, text, lines, b, cur
+    arch = os.path.join(A.WORKDIR, TASK_DIR, ARCHIVE)
+    if os.path.isfile(arch) and re.search(rf"^- \[.\] {re.escape(rid)} · ", _read_text(arch), re.M):
+        raise Conflict("Это дело уже в архиве — обновите страницу.")
+    raise Conflict("Дела с таким номером нет среди открытых — обновите страницу.")
+
+
+def _check_expect(cur, expect):
+    """Страница видела то же, что в базе? Сверяем только то, что она прислала."""
+    for k, v in (expect or {}).items():
+        if k not in ("due", "title", "status"):
+            continue
+        have, want = cur[k], (v or "")
+        if k == "due":
+            have, want = _norm_due(have), _norm_due(want)
+        if k == "title":
+            have, want = one_line(have), one_line(want)
+        if have != want:
+            raise Conflict("Дело уже поменяли в другом месте (бот или Mac) — правку не записал, чтобы не затереть. Обновите страницу.")
+
+
+def task_web(op, rid, fields=None, expect=None):
+    """Одна правка с пульта. op: close | cancel | edit (fields: title, due, status). Возвращает свежие поля дела."""
+    fields = fields or {}
+    if op not in ("close", "cancel", "edit"):
+        raise GuardError("Неизвестное действие.")
+    noop = lambda: (True, [])   # noqa: E731 — пересборка отдельно, одна на серию нажатий
+    with _task_lock:
+        real, text, lines, b, cur = _exact_task(rid)
+        _check_expect(cur, expect)
+        if op in ("close", "cancel"):
+            task_close(rid.strip().upper(), cancel=(op == "cancel"), run=noop)
+            rebuild_later()
+            return {"ok": True, "rid": rid, "op": op}
+        new = dict(cur)
+        if "title" in fields:
+            t = one_line(fields["title"])
+            if len(t) < 5 or "·" in t:
+                raise GuardError("Суть — одно действие с глагола, от 5 знаков, без «·».")
+            new["title"] = t
+        if "due" in fields:
+            new["due"] = _norm_due(fields["due"])
+        if "status" in fields:
+            if fields["status"] not in WEB_STATUS:
+                raise GuardError("Статус — не начато, в работе, ждём, блокер или пауза.")
+            new["status"] = fields["status"]
+        if new == cur:
+            return {"ok": True, "rid": rid, "op": op, "task": new, "same": True}
+        lines[b[0]] = f"- [{WEB_STATUS[new['status']]}] {rid.strip().upper()} · {new['due']} · {new['project']} · {new['title']} · {new['who']}"
+        _save_many([(real, text, "\n".join(lines))], run=noop)
+    rebuild_later()
+    return {"ok": True, "rid": rid, "op": op, "task": new}
 
 
 # ── Агент для голосовой колонки: вопрос → Claude Code в папке базы (по подписке) → короткий ответ для озвучки ─────────

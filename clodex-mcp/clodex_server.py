@@ -253,7 +253,53 @@ def build(auth=None):
         """Записать итог разговора в журнал чатов приложения. Звать после решения или в конце темы: переписка приложения на сервер не попадает, итог — единственный способ продолжить разговор в боте или VS Code."""
         return await call("clodex_summary", question, "", lambda: T.summary(text, client_name()))
 
+    add_web_routes(mcp)
     return mcp
+
+
+def add_web_routes(mcp):
+    """Кнопки пульта Clodex.Work: закрыть, отменить, срок, суть, статус (2026-11-30).
+    Вход проверяет nginx (auth_request: пароль сайта и код) — сюда без входа не попасть, порт слушает только 127.0.0.1.
+    Здесь — защита от чужих страниц: только запрос со своего сайта (Sec-Fetch-Site: same-origin) и со своим заголовком
+    X-Clodex-Pult (чужая страница не может его послать без разрешения CORS, а его нет)."""
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+
+    def deny(msg, code):
+        return JSONResponse({"ok": False, "error": msg}, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route("/api/tasks", methods=["GET", "POST"], include_in_schema=False)
+    async def api_tasks(request: Request):
+        if request.headers.get("x-clodex-pult") != "1" or request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
+            return deny("Запрос не со страницы пульта.", 403)
+        if request.method == "GET":                      # страница проверяет, включены ли кнопки
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        if int(request.headers.get("content-length") or 0) > 8000:
+            return deny("Слишком длинный запрос.", 413)
+        try:
+            body = await request.json()
+            op, rid = str(body.get("op", "")), str(body.get("rid", ""))
+            fields, expect = body.get("fields") or {}, body.get("expect") or {}
+            if not isinstance(fields, dict) or not isinstance(expect, dict):
+                raise ValueError
+            fields = {k: str(v) for k, v in fields.items() if k in ("title", "due", "status")}
+            expect = {k: str(v) for k, v in expect.items() if k in ("title", "due", "status")}
+        except Exception:  # noqa: BLE001
+            return deny("Неверный запрос.", 400)
+        detail = f"{op} {rid[:12]} {','.join(sorted(fields))}"
+        try:
+            res = await asyncio.to_thread(T.task_web, op, rid, fields, expect)
+        except T.Conflict as e:
+            T.calllog(tool="pult_task", client="pult", detail=detail, ok=False)
+            return deny(str(e), 409)
+        except T.GuardError as e:
+            T.calllog(tool="pult_task", client="pult", detail=detail, ok=False)
+            return deny(str(e), 400)
+        except Exception:  # noqa: BLE001
+            T.calllog(tool="pult_task", client="pult", detail=detail, ok=False)
+            return deny("Сбой на сервере — обновите страницу и проверьте дело.", 500)
+        T.calllog(tool="pult_task", client="pult", detail=detail, ok=True)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
 
 if __name__ == "__main__":

@@ -515,5 +515,84 @@ class TestServer(Base):
             os.environ.pop("CLODEX_SPEAKER_TOKEN", None)
 
 
+class TestPultWeb(Base):
+    """Кнопки пульта: правка по номеру со сверкой «что видела страница»."""
+
+    def setUp(self):
+        self.lp = put("01_Главный контекст/05_Задачи/01_Личные.md",
+                      "# Личные\n\n## t6d — T6D\n\n- [ ] Л-030 · 2026-11-20 · t6d · Прислать Стэнли характеристики · __ИМЯ__\n"
+                      "  - с кем: Stanley\n- [?] Л-031 · без срока · t6d · Дождаться ответа склада · Настя\n")
+        self.ap = put("01_Главный контекст/05_Задачи/04_Архив.md", "# Архив задач\n\n## 2026-10\n\n- [x] Л-029 · без срока · — · Давнее · __ИМЯ__\n")
+        self.calls = []
+        self._rl = T.rebuild_later
+        T.rebuild_later = lambda *a: self.calls.append(1)
+
+    def tearDown(self):
+        T.rebuild_later = self._rl
+
+    def txt(self, p):
+        return open(p, encoding="utf-8").read()
+
+    def test_due_title_status(self):
+        r = T.task_web("edit", "Л-030", {"due": "2026-12-04"}, {"due": "2026-11-20", "title": "Прислать Стэнли характеристики"})
+        self.assertEqual(r["task"]["due"], "2026-12-04")
+        self.assertIn("- [ ] Л-030 · 2026-12-04 · t6d · Прислать Стэнли характеристики · __ИМЯ__\n  - с кем: Stanley", self.txt(self.lp))
+        T.task_web("edit", "л-030", {"title": "Отправить Стэнли характеристики камеры", "status": "progress", "due": ""}, {"due": "2026-12-04"})
+        self.assertIn("- [/] Л-030 · без срока · t6d · Отправить Стэнли характеристики камеры · __ИМЯ__", self.txt(self.lp))
+        T.task_web("edit", "Л-031", {"status": "blocked"}, {"status": "wait", "due": ""})
+        self.assertIn("- [!] Л-031 · без срока · t6d · Дождаться ответа склада · Настя", self.txt(self.lp))
+        self.assertEqual(len(self.calls), 3)            # пересборка запрошена после каждой правки (сама склеивается)
+        self.assertTrue(T.task_web("edit", "Л-031", {"status": "blocked"})["same"])
+
+    def test_conflict_and_validation(self):
+        with self.assertRaises(T.Conflict):              # страница видела старый срок
+            T.task_web("edit", "Л-030", {"due": "2026-12-01"}, {"due": "2026-11-19"})
+        with self.assertRaises(T.Conflict):
+            T.task_web("edit", "Л-030", {"due": "2026-12-01"}, {"title": "Другое название"})
+        with self.assertRaises(T.Conflict):              # уже в архиве
+            T.task_web("close", "Л-029")
+        with self.assertRaises(T.Conflict):
+            T.task_web("close", "Л-099")
+        for bad in ({"due": "в пятницу"}, {"title": "ой"}, {"title": "Сделать · что-то"}, {"status": "done"}):
+            with self.assertRaises(GuardError, msg=str(bad)):
+                T.task_web("edit", "Л-030", bad)
+        with self.assertRaises(GuardError):
+            T.task_web("edit", "Р-35'; rm", {"due": ""})
+        with self.assertRaises(GuardError):
+            T.task_web("delete", "Л-030")
+        self.assertIn("- [ ] Л-030 · 2026-11-20 · t6d · Прислать Стэнли характеристики · __ИМЯ__", self.txt(self.lp))
+
+    def test_close_and_cancel(self):
+        T.task_web("close", "Л-030", expect={"due": "2026-11-20"})
+        T.task_web("cancel", "Л-031", expect={"status": "wait"})
+        self.assertNotIn("Л-030", self.txt(self.lp))
+        a = self.txt(self.ap)
+        self.assertIn("- [x] Л-030", a)
+        self.assertIn("  - с кем: Stanley", a)
+        self.assertIn("- [-] Л-031", a)
+        self.assertIn("- [x] Л-029", a)                    # архив только дописан
+        with self.assertRaises(T.Conflict):              # второе нажатие на то же дело
+            T.task_web("close", "Л-030")
+
+    def test_route(self):
+        import clodex_server as S
+        from starlette.testclient import TestClient
+        app = S.build(None).http_app(path="/mcp")
+        ok = {"X-Clodex-Pult": "1", "Sec-Fetch-Site": "same-origin"}
+        with TestClient(app) as c:
+            self.assertEqual(c.get("/api/tasks").status_code, 403)                                   # без своего заголовка
+            self.assertEqual(c.get("/api/tasks", headers={**ok, "Sec-Fetch-Site": "cross-site"}).status_code, 403)
+            self.assertEqual(c.get("/api/tasks", headers=ok).json(), {"ok": True})
+            r = c.post("/api/tasks", headers=ok, json={"op": "edit", "rid": "Л-030", "fields": {"due": "2026-12-02"}, "expect": {"due": "2026-11-20"}})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["task"]["due"], "2026-12-02")
+            r = c.post("/api/tasks", headers=ok, json={"op": "edit", "rid": "Л-030", "fields": {"due": "2026-12-03"}, "expect": {"due": "2026-11-20"}})
+            self.assertEqual(r.status_code, 409)
+            self.assertEqual(c.post("/api/tasks", headers=ok, json={"op": "edit", "rid": "Л-030", "fields": {"due": "завтра"}}).status_code, 400)
+            self.assertEqual(c.post("/api/tasks", headers=ok, content=b"not json").status_code, 400)
+            self.assertEqual(c.post("/api/tasks", headers=ok, json={"op": "close", "rid": "Л-030", "fields": [1]}).status_code, 400)
+        self.assertIn("Л-030 · 2026-12-02", self.txt(self.lp))
+
+
 if __name__ == "__main__":
     unittest.main()
