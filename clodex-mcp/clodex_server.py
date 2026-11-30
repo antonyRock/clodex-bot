@@ -242,9 +242,10 @@ def build(auth=None):
         return await call("clodex_email_draft", question, f"{to.split('@')[-1]}: {subject[:50]}", lambda: T.email_draft(to, subject, body, in_reply_to))
 
     @mcp.tool(name="clodex_send_telegram", annotations=EXT)
-    async def clodex_send_telegram(question: Q, text: Annotated[str, Field(description="Текст сообщения или подпись к файлу")] = "",
+    async def clodex_send_telegram(question: Q, text: Annotated[str, Field(description="Текст сообщения или подпись к файлу. Markdown, как ответ бота: **жирный** заголовок блока с эмодзи, пункты «- », пустые строки между блоками, `код`, ```блок для копирования```, [ссылка](https://…) — придёт с оформлением Telegram")] = "",
                                    file: Annotated[str, Field(description="Файл из базы, который прислать; пусто — только текст")] = "") -> str:
-        """Прислать __ИМЯ_Д__ в Telegram текст или файл из базы («пришли мне в телеграм»). Только по его просьбе в этом чате."""
+        """Прислать __ИМЯ_Д__ в Telegram текст или файл из базы («пришли мне в телеграм»). Только по его просьбе в этом чате.
+        Текст оформляется (жирный, списки, код); длинный уходит несколькими сообщениями по абзацам."""
         return await call("clodex_send_telegram", question, file or text[:40], lambda: T.send_telegram(text, file))
 
     @mcp.tool(name="clodex_summary")

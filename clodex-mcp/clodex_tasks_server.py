@@ -66,7 +66,7 @@ def telegram_text(text, file="", html=False):
     if file:
         raise A.GuardError("Файлы через этот коннектор не отправляются — только текст.")
     if not html:
-        return T.send_telegram(text, "")
+        return T.send_telegram(text, "", markdown=False)   # узкий вход: без Markdown-ссылок с подменённым текстом
     import html as H, re
     T.ext_limit()
     if not text:

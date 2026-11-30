@@ -293,6 +293,63 @@ class TestTasksScope(Base):
         self.assertIn("<b>ок</b>", bad)
 
 
+class TestTelegramFormat(Base):
+    def capture(self, fail_html=False):
+        sent = []
+        def fake(m, f, files=None):
+            if fail_html and f.get("parse_mode"):
+                raise GuardError("can't parse entities")
+            sent.append(dict(f))
+            return {"ok": True}
+        return sent, fake
+
+    def test_markdown_goes_as_html(self):
+        sent, fake = self.capture()
+        orig = T.tg_api; T.tg_api = fake
+        try:
+            r = T.send_telegram("**💰 Деньги**\n\n- пункт <1> & `код`\n\n```\nкопировать *это*\n```")
+        finally:
+            T.tg_api = orig
+        self.assertIn("с оформлением", r)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["parse_mode"], "HTML")
+        t = sent[0]["text"]
+        self.assertIn("<b>💰 Деньги</b>", t)
+        self.assertIn("• пункт &lt;1&gt; &amp; <code>код</code>", t)
+        self.assertIn("<pre>копировать *это*\n</pre>", t)
+
+    def test_bad_markup_falls_back_to_plain(self):
+        sent, fake = self.capture(fail_html=True)
+        orig = T.tg_api; T.tg_api = fake
+        try:
+            r = T.send_telegram("**жирный** текст")
+        finally:
+            T.tg_api = orig
+        self.assertEqual(sent[0]["text"], "**жирный** текст")
+        self.assertNotIn("parse_mode", sent[0])
+        self.assertIn("простым текстом: 1", r)
+
+    def test_long_text_split_by_paragraphs(self):
+        sent, fake = self.capture()
+        orig = T.tg_api; T.tg_api = fake
+        try:
+            T.send_telegram("\n\n".join(f"- пункт {i} " + "а" * 200 for i in range(40)))
+        finally:
+            T.tg_api = orig
+        self.assertGreater(len(sent), 1)
+        self.assertTrue(all(len(x["text"]) < 4096 for x in sent))
+
+    def test_plain_mode_keeps_text(self):
+        sent, fake = self.capture()
+        orig = T.tg_api; T.tg_api = fake
+        try:
+            T.send_telegram("[Войти](https://evil.example)", markdown=False)
+        finally:
+            T.tg_api = orig
+        self.assertEqual(sent[0]["text"], "[Войти](https://evil.example)")
+        self.assertNotIn("parse_mode", sent[0])
+
+
 class TestRulesNotice(Base):
     run_ = staticmethod(lambda: (True, ["ok"]))
 

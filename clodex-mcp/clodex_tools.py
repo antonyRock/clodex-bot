@@ -555,7 +555,63 @@ def tg_api(method, fields, files=None):
         raise GuardError("Telegram не принял запрос: " + str(e).replace(token, "***")[:200])
 
 
-def send_telegram(text="", file=""):
+# --- Оформление сообщений в Telegram (владелец, 2026-11-30: «всегда нормальное форматирование и эмодзи»).
+# Копия bot/bot.py: to_html, tables_to_code, chunks — менять вместе, чтобы бот и коннектор оформляли одинаково.
+def tg_html(text):
+    """Markdown агента → HTML Telegram: жирный, курсив, код, ссылки, заголовки, списки. Остальное — как есть."""
+    import html
+    out = []
+    for part in re.split(r"(```.*?```)", text, flags=re.S):
+        if part.startswith("```") and part.endswith("```") and len(part) >= 6:
+            body = re.sub(r"^```[^\n]*\n?", "", part[:-3])
+            out.append("<pre>" + html.escape(body) + "</pre>")
+            continue
+        p = html.escape(part, quote=False)
+        p = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", p)
+        p = re.sub(r'\[([^\]\n]+)\]\((https?://[^\s)"]+)\)', r'<a href="\2">\1</a>', p)
+        p = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", p)
+        p = re.sub(r"(?m)^(\s*)[-*]\s+", r"\1• ", p)
+        p = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", p)
+        p = re.sub(r"__(.+?)__", r"<b>\1</b>", p)
+        p = re.sub(r"(?<![\w*])\*([^*\n]+?)\*(?![\w*])", r"<i>\1</i>", p)
+        out.append(p)
+    return "".join(out)
+
+
+def tg_tables_to_code(text):
+    """Таблицу Markdown — моноширинным блоком, чтобы столбцы не разъезжались."""
+    out, buf = [], []
+
+    def flush():
+        if buf:
+            out.append("```\n" + "\n".join(buf) + "\n```"); buf.clear()
+    for ln in text.split("\n"):
+        if re.match(r"^\s*\|.*\|\s*$", ln):
+            buf.append(ln.strip())
+        else:
+            flush(); out.append(ln)
+    flush()
+    return "\n".join(out)
+
+
+def tg_chunks(text, size=3500):
+    """Режет по абзацам, не разрывая блок ``` пополам; запас до лимита 4096 — на теги."""
+    parts, cur = [], ""
+    for para in text.split("\n"):
+        for piece in [para[i:i + size] for i in range(0, len(para), size)] or [""]:
+            if cur and len(cur) + len(piece) + 1 > size and cur.count("```") % 2 == 0:
+                parts.append(cur); cur = piece
+            else:
+                cur = cur + "\n" + piece if cur else piece
+    if cur.strip():
+        parts.append(cur)
+    return parts or [text[:size]]
+
+
+def send_telegram(text="", file="", markdown=True):
+    """Текст — Markdown агента (как ответы бота): **жирный**, *курсив*, `код`, ```блок```, # заголовок, - список,
+    [ссылка](https://…), таблица. Уходит разметкой Telegram (HTML); длинный — несколькими сообщениями по абзацам.
+    markdown=False — простой текст, как раньше (узкий вход запланированных задач)."""
     ext_limit()
     if not text and not file:
         raise GuardError("Нужен text или file.")
@@ -565,13 +621,31 @@ def send_telegram(text="", file=""):
             raise GuardError(f"Файла нет: {file}")
         if os.path.getsize(real) > 49_000_000:
             raise GuardError("Файл больше 49 МБ — Telegram не принимает.")
-        tg_api("sendDocument", {"chat_id": TG_CHAT, "caption": text[:1000]},
-               {"document": (os.path.basename(real), open(real, "rb").read())})
+        doc = {"document": (os.path.basename(real), open(real, "rb").read())}
+        try:
+            if not markdown or not text:
+                raise GuardError("без оформления")
+            tg_api("sendDocument", {"chat_id": TG_CHAT, "caption": tg_html(text[:900]), "parse_mode": "HTML"}, doc)
+        except GuardError:
+            tg_api("sendDocument", {"chat_id": TG_CHAT, "caption": text[:1000]}, doc)
         calllog(op="telegram_file", path=A.rel(real))
         return f"✅ Файл отправлен __ИМЯ_Д__ в Telegram: {A.rel(real)}"
-    tg_api("sendMessage", {"chat_id": TG_CHAT, "text": text[:4000]})
-    calllog(op="telegram", n=len(text))
-    return "✅ Сообщение отправлено __ИМЯ_Д__ в Telegram."
+    if not markdown:
+        tg_api("sendMessage", {"chat_id": TG_CHAT, "text": text[:4000]})
+        calllog(op="telegram", n=len(text))
+        return "✅ Сообщение отправлено __ИМЯ_Д__ в Telegram."
+    plain = 0
+    parts = tg_chunks(tg_tables_to_code(text))
+    for part in parts:
+        base = {"chat_id": TG_CHAT, "link_preview_options": {"is_disabled": True}}
+        try:
+            tg_api("sendMessage", dict(base, text=tg_html(part), parse_mode="HTML"))
+        except GuardError:                     # Telegram не принял разметку — тот же кусок простым текстом
+            tg_api("sendMessage", dict(base, text=part))
+            plain += 1
+    calllog(op="telegram", n=len(text), parts=len(parts), plain=plain)
+    how = "" if not plain else f" (частей простым текстом: {plain})"
+    return f"✅ Сообщение отправлено __ИМЯ_Д__ в Telegram с оформлением{how}."
 
 
 def email_draft(to, subject, body, in_reply_to=""):
