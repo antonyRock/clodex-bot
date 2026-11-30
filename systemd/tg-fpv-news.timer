@@ -1,0 +1,7 @@
+[Unit]
+Description=FPV news draft for the channel daily 12:30 MSK
+[Timer]
+OnCalendar=*-*-* 12:30:00
+Persistent=false
+[Install]
+WantedBy=timers.target

@@ -894,6 +894,72 @@ def private_owner(chat, uid):
     return uid in ALLOWED and (chat or {}).get("type") == "private" and (chat or {}).get("id") == uid
 
 
+FPV_DRAFTS = "/root/Claude_кэш/tg-live/drafts"     # черновики постов на канал (пишет /root/tg-reader/fpv_news.py)
+TGREAD_PY = "/root/tg-reader/venv/bin/python"
+
+
+def fpv_draft_by_msg(mid):
+    """Черновик поста, которому принадлежит сообщение бота (ответ владельца на него — правка)."""
+    try:
+        for f in os.listdir(FPV_DRAFTS):
+            d = json.load(open(os.path.join(FPV_DRAFTS, f), encoding="utf-8"))
+            if d.get("message_id") == mid and d.get("status") == "draft":
+                return d
+    except Exception as e:
+        log("fpv drafts error", repr(e))
+    return None
+
+
+def fpv_rewrite(chat, did, note):
+    env = dict(os.environ, TG_CHAT=str(chat))
+    r = subprocess.run([TGREAD_PY, "/root/tg-reader/fpv_news.py", "rewrite", did], input=note, env=env,
+                       capture_output=True, text=True, timeout=960)
+    if r.returncode:
+        log("fpv rewrite fail", (r.stderr or r.stdout)[-300:])
+
+
+def fpv_button(chat, m, action, did):
+    """Кнопки под черновиком поста: «Опубликовать» — publish.py (сеанс владельца), «Пропустить» — пометить и убрать кнопки."""
+    if not re.fullmatch(r"[0-9a-f]{10}", did or ""):
+        return
+    def markup(kb):
+        try:
+            api("editMessageReplyMarkup", {"chat_id": chat, "message_id": m.get("message_id"),
+                                           "reply_markup": json.dumps({"inline_keyboard": kb})}, timeout=10)
+        except Exception as e:
+            log("fpv markup", repr(e))
+    path = os.path.join(FPV_DRAFTS, did + ".json")
+    if action == "skip":
+        try:
+            d = json.load(open(path, encoding="utf-8"))
+            if d.get("status") == "draft":
+                d["status"] = "skipped"
+                json.dump(d, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        except Exception as e:
+            log("fpv skip", repr(e))
+        markup([])
+        chatlog("я", "пост на канал: пропустить")
+        return send(chat, "Пропустил, в канал не ушло.")
+    if action != "pub":
+        return
+    markup([])
+    chatlog("я", "пост на канал: опубликовать")
+
+    def run():
+        try:
+            r = subprocess.run([TGREAD_PY, "/root/tg-reader/publish.py", did], capture_output=True, text=True, timeout=180)
+            res = json.loads((r.stdout.strip().splitlines() or ["{}"])[-1])
+        except Exception as e:
+            res = {"ok": False, "error": repr(e)[:300]}
+        if res.get("ok"):
+            send(chat, f"✅ Опубликовано в канале: {res.get('link')}")
+        else:
+            markup([[{"text": "📤 Опубликовать", "callback_data": f"fp:pub:{did}"},
+                     {"text": "✖️ Пропустить", "callback_data": f"fp:skip:{did}"}]])
+            send(chat, f"⚠️ Не опубликовалось: {res.get('error')}. Кнопки вернул — можно нажать ещё раз.")
+    threading.Thread(target=run, daemon=True).start()
+
+
 def handle_callback(cb):
     """Нажатие кнопки под ответом."""
     uid = cb.get("from", {}).get("id")
@@ -917,6 +983,9 @@ def handle_callback(cb):
         reminder_button(chat, cb.get("message") or {}, data.split(":")[1:])
     elif data.startswith("pf:") and chat:
         checkup_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    elif data.startswith("fp:") and chat:
+        parts = data.split(":")
+        fpv_button(chat, cb.get("message") or {}, parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
     elif data.startswith("de:") and chat:
         doctor_error_button(chat, cb.get("message") or {}, data[3:])
     elif data.startswith("dl:") and chat:
@@ -1115,6 +1184,13 @@ def handle(msg):
     if text.startswith("/status") or text.strip().lower().strip(".!?") in STATUS_WORDS:
         chatlog("я", text)
         return system_status(chat)
+    rep = (msg.get("reply_to_message") or {}).get("message_id")
+    if rep and text:
+        post = fpv_draft_by_msg(rep)
+        if post:   # ответ на черновик поста на канал — это правка поста, а не вопрос агенту
+            chatlog("я", f"правка поста на канал: {text}")
+            threading.Thread(target=fpv_rewrite, args=(chat, post["id"], text), daemon=True).start()
+            return send(chat, "Переписываю пост — новый вариант с кнопками пришлю через минуту-две.")
     draft = load_state().get(f"draft_{chat}")
     if draft and text.strip().lower().strip(".!") in ("да", "отправить", "отправляй", "/send"):
         return send_email(chat, draft)

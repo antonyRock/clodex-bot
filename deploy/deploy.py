@@ -67,7 +67,7 @@ def setup_tgread():
         run(sys.executable, "-m", "venv", venv)
         run(venv + "/bin/pip", "install", "--quiet", "telethon")
     if os.path.exists("/root/.telegram-session/owner.session"):
-        for t in ("tg-collect.timer", "tg-review.timer", "tg-evening.timer"):
+        for t in ("tg-collect.timer", "tg-review.timer", "tg-evening.timer", "tg-fpv-news.timer"):
             run("systemctl", "enable", "--now", t)
     else:
         print("Telegram: нет сеанса /root/.telegram-session/owner.session — таймеры сбора не включены (нужен вход).")
@@ -149,7 +149,7 @@ def main():
         run("systemctl", "enable", "--now", "vpn-stats.timer")   # статистика VPN — только если стоит Xray
     if any(rel.endswith(("ai-news.timer", "ai-news.service")) for rel, _ in changes):
         run("systemctl", "enable", "--now", "ai-news.timer")   # новости ИИ в 11:00
-    if "tgread" in parts or any(re.search(r"tg-(collect|review|evening)\.", rel) for rel, _ in changes):
+    if "tgread" in parts or any(re.search(r"tg-(collect|review|evening|fpv-news)\.", rel) for rel, _ in changes):
         setup_tgread()
     if "bot" in parts or "systemd" in parts:
         run("systemctl", "restart", "tg-bot")   # остальные скрипты запускаются таймерами — подхватят сами

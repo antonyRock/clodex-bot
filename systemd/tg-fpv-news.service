@@ -1,0 +1,14 @@
+[Unit]
+Description=Channel post: daily FPV/drones news draft to bot (publish only by owner's button)
+After=network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/root/tg-reader
+EnvironmentFile=/root/.config/tg-bot.env
+EnvironmentFile=/root/.config/claude-token
+Environment=TG_CHAT=__TG_ID__
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+ExecStart=/root/tg-reader/venv/bin/python /root/tg-reader/fpv_news.py
+TimeoutStartSec=1900
