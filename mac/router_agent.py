@@ -381,7 +381,10 @@ def act_uroki(args):
     if sub == "log":
         n = args[1] if len(args) > 1 and args[1].isdigit() else "30"
         st = uroki_state()
-        out = [d for d in uroki("log", n).split() if d]
+        noise = ("apple.com", "icloud.com", "apple-cloudkit.com", "mzstatic.com", "aaplimg.com", "apple-dns.net",
+                 "clients1.google.com", "gstatic.com")   # фоновые службы системы — не то, что открывал человек
+        out = [d for d in uroki("log", "300").split() if d and not any(d == x or d.endswith("." + x) for x in noise)]
+        out = out[-int(n):]
         if not out:
             return "Пока никто в режиме уроков ничего не открывал."
         allowed = lambda d: any(d == a or d.endswith("." + a) for a in st["domains"])
