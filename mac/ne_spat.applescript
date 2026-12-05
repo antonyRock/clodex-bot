@@ -3,6 +3,10 @@
 -- (С 2026-12-05 агент роутера живёт на самом роутере.)
 -- Пока программа запущена, работает и Mac-помощник (~/bin/mac_agent_run.sh → mac/mac_agent.py):
 -- бот отдаёт ему задачи, которые с сервера не сделать (барбершоп, Авито). Закрыли — помощник выходит сам.
+-- Крышка закрыта — экран гасится (pmset displaysleepnow): с запретом сна macOS сама его не гасит,
+-- экран светится под крышкой и греется (замечено 2026-12-05). Проверка раз в 3 с, повтор раз в 30 с, пока закрыта.
+
+property lidTicks : -1 -- -1: крышка открыта; иначе — сколько проверок она уже закрыта
 
 on setSleep(v)
 	try
@@ -17,6 +21,19 @@ on run
 	do shell script "/usr/bin/pkill -f mac_agent.py; /usr/bin/nohup $HOME/bin/mac_agent_run.sh >/dev/null 2>&1 &"
 	display notification "Mac не уснёт с закрытой крышкой. Бот может давать задачи Mac." with title "Не спать ☕"
 end run
+
+on idle
+	try
+		set closedNow to (do shell script "/usr/sbin/ioreg -r -k AppleClamshellState -d 1 | /usr/bin/grep -c '\"AppleClamshellState\" = Yes' || true") is not "0"
+		if closedNow then
+			set lidTicks to lidTicks + 1
+			if lidTicks mod 10 is 0 then do shell script "/usr/bin/pmset displaysleepnow"
+		else
+			set lidTicks to -1
+		end if
+	end try
+	return 3
+end idle
 
 on quit
 	try
