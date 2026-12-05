@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Агент на Mac дома: выполняет команды бота на домашнем роутере Netcraze / Keenetic.
+"""Агент дома: выполняет команды бота на домашнем роутере Netcraze / Keenetic.
+Работает на самом роутере (Entware, router/install.sh) или на Mac в домашней сети.
 
 Сам спрашивает у сервера по HTTPS «есть ли команды» (router_relay.py на сервере), выполняет их через
 API роутера (http://<роутер>/rci/) и возвращает ответ. Входящих подключений к Mac нет.
@@ -12,23 +13,36 @@ API роутера (http://<роутер>/rci/) и возвращает отве
   ROUTER_URL     адрес роутера, по умолчанию http://192.168.1.1
   ROUTER_SECRETS файл доступов (Markdown): раздел «## Домашний роутер Netcraze…» с «вход `логин` · пароль `…`»
                  и строкой «ключ агента роутера: `…`» — секреты не копируются в другие файлы
-  ROUTER_DEVICES таблица устройств (Markdown, колонки: Имя в роутере | Что это | Чьё | Как подключено | MAC)
+  ROUTER_KEY_FILE файл с ключом посредника (вместо строки в файле доступов; так на роутере)
+  ROUTER_DEVICES таблица устройств (Markdown, колонки: Имя в роутере | Что это | Чьё | Как подключено | MAC);
+                 на роутере её присылает сервер вместе с командой
   ROUTER_STATE   папка для таймеров (по умолчанию ~/Library/Application Support/router-agent)
+  UROKI          программа режима уроков (router/uroki.sh), по умолчанию /opt/bin/uroki
 Проверка без сервера: router_agent.py --local devices | block <устройство> 5 | unblock <устройство> …
 """
-import hashlib, http.cookiejar, json, os, re, socket, sys, time, urllib.error, urllib.request
+import hashlib, http.cookiejar, json, os, re, socket, subprocess, sys, time, urllib.error, urllib.request
 
 RELAY = os.environ.get("ROUTER_RELAY", "").rstrip("/")
+WHO = os.environ.get("ROUTER_WHO", "Mac")   # кто выполняет команды: «Mac» или «Роутер» — для ответов
 ROUTER = os.environ.get("ROUTER_URL", "http://192.168.1.1").rstrip("/")
 SECRETS = os.path.expanduser(os.environ.get("ROUTER_SECRETS", ""))
 DEVICES = os.path.expanduser(os.environ.get("ROUTER_DEVICES", ""))
 STATE = os.path.expanduser(os.environ.get("ROUTER_STATE", "~/Library/Application Support/router-agent"))
 TIMERS = os.path.join(STATE, "timers.json")
+KEY_FILE = os.environ.get("ROUTER_KEY_FILE", "")
+UROKI = os.environ.get("UROKI", "/opt/bin/uroki")
+CMD_DEVICES = {}   # таблица устройств, присланная сервером с последней командой
 SYN = {"телевизор": "tv", "телек": "tv", "телевизора": "tv", "тв": "tv", "телевизору": "tv"}
 
 
 def log(*a):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def relay_key():
+    if KEY_FILE:
+        return open(KEY_FILE).read().strip()
+    return secrets()[2]
 
 
 def secrets():
@@ -45,8 +59,9 @@ class Router:
         self.op = None
 
     def login(self):
-        user, pw, _ = secrets()
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        if ROUTER.startswith("http://127.0.0.1:79"):
+            return   # на самом роутере местный API работает без входа
         try:
             self.op.open(ROUTER + "/auth", timeout=10)
             return
@@ -54,6 +69,7 @@ class Router:
             if e.code != 401:
                 raise
             realm, ch = e.headers["X-NDM-Realm"], e.headers["X-NDM-Challenge"]
+        user, pw, _ = secrets()
         md5 = hashlib.md5(f"{user}:{realm}:{pw}".encode()).hexdigest()
         body = json.dumps({"login": user, "password": hashlib.sha256((ch + md5).encode()).hexdigest()}).encode()
         self.op.open(urllib.request.Request(ROUTER + "/auth", data=body, headers={"Content-Type": "application/json"}), timeout=10)
@@ -92,6 +108,8 @@ R = Router()
 # ---------- устройства ----------
 def device_table():
     """MAC → (имя в таблице, что это, чьё) из таблицы устройств в досье."""
+    if CMD_DEVICES:
+        return {m.lower(): tuple(v) for m, v in CMD_DEVICES.items()}
     out = {}
     try:
         for line in open(DEVICES, encoding="utf-8"):
@@ -104,6 +122,8 @@ def device_table():
 
 
 def my_ip():
+    if ROUTER.startswith("http://127.0.0.1"):
+        return ""   # агент на самом роутере — «своего» устройства в сети нет
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect((ROUTER.split("//")[1].split(":")[0].split("/")[0], 80))
@@ -244,9 +264,13 @@ def act_status(args):
     hs = hosts()
     timers = load_timers()
     r = [h for h in hs if h["denied"] or h["rate"]]
-    if not r:
-        return "✅ Mac на связи. Ограничений нет: всем устройствам интернет открыт."
-    lines = ["✅ Mac на связи. Действуют ограничения:"]
+    ur = uroki_state()
+    if not r and not ur["macs"]:
+        return f"✅ {WHO} на связи. Ограничений нет: всем устройствам интернет открыт."
+    lines = [f"✅ {WHO} на связи. Действуют ограничения:"]
+    for h in hs:
+        if h["mac"] in ur["macs"]:
+            lines.append(f"• {label(h)} — 📚 режим уроков (открыто только: {', '.join(ur['domains']) or 'ничего'})")
     for h in r:
         s = f"• {label(h)}"
         if h["denied"]:
@@ -310,7 +334,63 @@ def act_unlimit(args):
     return f"✅ Ограничение скорости снято: {names(hs)}"
 
 
-ACTIONS = {"devices": act_devices, "status": act_status, "block": act_block, "unblock": act_unblock,
+def uroki_state():
+    if not os.path.exists(UROKI):
+        return {"domains": [], "macs": []}
+    out = subprocess.run([UROKI, "list"], capture_output=True, text=True, timeout=20).stdout
+    d = re.search(r"domains: (.*)", out)
+    m = re.search(r"macs: (.*)", out)
+    return {"domains": (d.group(1).split() if d else []), "macs": (m.group(1).split() if m else [])}
+
+
+def uroki(*a):
+    if not os.path.exists(UROKI):
+        raise PermissionError("Режим уроков есть только у агента на роутере.")
+    r = subprocess.run([UROKI, *a], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise ValueError((r.stdout + r.stderr).strip() or "режим уроков: ошибка")
+    return r.stdout
+
+
+def act_uroki(args):
+    """uroki on|off <устройство> · uroki add|del <сайт> · uroki list · uroki log [N]"""
+    need(args, 1, "uroki on|off <устройство> | add|del <сайт> | list | log")
+    sub = args[0].lower()
+    if sub in ("on", "off", "вкл", "выкл"):
+        need(args, 2, f"uroki {sub} <устройство>")
+        hs = resolve(args[1])
+        on = sub in ("on", "вкл")
+        for h in hs:
+            uroki("on" if on else "off", h["mac"])
+        st = uroki_state()
+        if on:
+            return (f"📚 Режим уроков включён: {names(hs)}. Открыто только: {', '.join(st['domains']) or 'ничего'} "
+                    "(с поддоменами). Shadowrocket и другие VPN на устройстве в этом режиме работать не будут.")
+        return f"✅ Режим уроков выключен: {names(hs)} — интернет как обычно."
+    if sub in ("add", "del"):
+        need(args, 2, f"uroki {sub} <сайт>")
+        uroki(sub, args[1])
+        st = uroki_state()
+        return ("✅ Сайт разрешён" if sub == "add" else "🗑 Сайт убран") + f". Сейчас открыто: {', '.join(st['domains']) or 'ничего'}."
+    if sub == "list":
+        st = uroki_state()
+        hs = {h["mac"]: h for h in hosts()}
+        who = [label(hs[m]) if m in hs else m for m in st["macs"]]
+        return (f"📚 Разрешённые сайты: {', '.join(st['domains']) or 'нет'}\n"
+                f"Режим включён: {', '.join(who) or 'ни у кого'}")
+    if sub == "log":
+        n = args[1] if len(args) > 1 and args[1].isdigit() else "30"
+        st = uroki_state()
+        out = [d for d in uroki("log", n).split() if d]
+        if not out:
+            return "Пока никто в режиме уроков ничего не открывал."
+        allowed = lambda d: any(d == a or d.endswith("." + a) for a in st["domains"])
+        lines = [("✅ " if allowed(d) else "🚫 ") + d for d in out]
+        return "Последние адреса, которые открывали в режиме уроков (🚫 — закрыто):\n" + "\n".join(lines)
+    raise ValueError("Есть: uroki on|off <устройство>, add|del <сайт>, list, log")
+
+
+ACTIONS = {"uroki": act_uroki, "devices": act_devices, "status": act_status, "block": act_block, "unblock": act_unblock,
            "limit": act_limit, "unlimit": act_unlimit}
 
 
@@ -329,7 +409,7 @@ def run(action, args):
 
 # ---------- связь с сервером ----------
 def relay_loop():
-    key = secrets()[2]
+    key = relay_key()
     if not RELAY or not key:
         sys.exit("Нет ROUTER_RELAY или строки «ключ агента роутера» в файле доступов.")
     hdr = {"X-Router-Key": key, "User-Agent": "router-agent/1"}
@@ -348,6 +428,8 @@ def relay_loop():
             cmd = json.loads(r.read())
             if time.time() - float(cmd.get("ts") or time.time()) > 50:
                 continue   # бот уже не ждёт — не выполнять с опозданием
+            global CMD_DEVICES
+            CMD_DEVICES = cmd.get("devices") or {}
             ok, text = run(cmd.get("action"), [str(x) for x in cmd.get("args") or []])
             log("команда", cmd.get("action"), cmd.get("args"), "→", "ok" if ok else "отказ")
             body = json.dumps({"id": cmd["id"], "ok": ok, "text": text}, ensure_ascii=False).encode()

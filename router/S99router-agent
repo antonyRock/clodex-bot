@@ -1,0 +1,45 @@
+#!/bin/sh
+# Агент бота на роутере (Entware): забирает команды с сервера по HTTPS и выполняет их на роутере.
+# Ставится в /opt/etc/init.d/; Entware запускает его при старте роутера.
+# Ключ посредника — /opt/etc/router-agent/key (только root), адрес сервера — /opt/etc/router-agent/relay.
+D=/opt/etc/router-agent
+PIDFILE=/opt/var/run/router-agent.pid
+LOG=/opt/var/log/router-agent.log
+
+loop() {
+	while true; do
+		ROUTER_RELAY="$(cat $D/relay)" ROUTER_URL=http://127.0.0.1:79 ROUTER_KEY_FILE=$D/key \
+		ROUTER_STATE=/opt/var/lib/router-agent ROUTER_WHO="Роутер" UROKI=/opt/bin/uroki \
+			/opt/bin/python3 $D/router_agent.py >> $LOG 2>&1
+		sleep 10
+		# журнал не даём разрастись: больше 1 МБ — оставить последние 2000 строк
+		[ "$(wc -c < $LOG)" -gt 1048576 ] && tail -n 2000 $LOG > $LOG.tmp && mv $LOG.tmp $LOG
+		[ -f /opt/var/log/uroki-dns.log ] && [ "$(wc -c < /opt/var/log/uroki-dns.log)" -gt 5242880 ] && \
+			tail -n 5000 /opt/var/log/uroki-dns.log > /opt/var/log/uroki-dns.tmp && mv /opt/var/log/uroki-dns.tmp /opt/var/log/uroki-dns.log
+	done
+}
+
+case "$1" in
+start)
+	[ -f $PIDFILE ] && kill -0 "$(cat $PIDFILE)" 2>/dev/null && { echo "already running"; exit 0; }
+	mkdir -p /opt/var/run /opt/var/log /opt/var/lib/router-agent
+	loop </dev/null >/dev/null 2>&1 &
+	echo $! > $PIDFILE
+	echo "started"
+	;;
+stop)
+	[ -f $PIDFILE ] && kill "$(cat $PIDFILE)" 2>/dev/null
+	for p in $(pgrep -f "$D/router_agent.py"); do kill "$p" 2>/dev/null; done
+	rm -f $PIDFILE
+	echo "stopped"
+	;;
+restart)
+	$0 stop; sleep 1; $0 start
+	;;
+status)
+	[ -f $PIDFILE ] && kill -0 "$(cat $PIDFILE)" 2>/dev/null && pgrep -f "$D/router_agent.py" >/dev/null && echo "alive" || { echo "dead"; exit 1; }
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart|status}"
+	;;
+esac

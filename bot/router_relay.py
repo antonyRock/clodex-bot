@@ -2,7 +2,7 @@
 """Посредник между ботом и домашним роутером (через Mac дома).
 
 Сервер до роутера не достаёт: у дома нет своего внешнего адреса, а туннель (VPN) до сервера
-рискует блокировкой адреса. Поэтому связь обратная: Mac дома (mac/router_agent.py) сам
+рискует блокировкой адреса. Поэтому связь обратная: агент дома (mac/router_agent.py — на роутере или на Mac) сам
 раз за разом спрашивает у сервера по HTTPS «есть ли команды» — для провайдера это обычный заход на сайт.
 
 Слушает 127.0.0.1:8097. Снаружи через nginx доступны только два адреса (для Mac, по ключу в заголовке):
@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8097
 TOKEN_FILE = os.environ.get("ROUTER_RELAY_TOKEN", "/root/.config/router-relay.token")
-POLL_WAIT, RESULT_WAIT, MAX_BODY = 25, 45, 256 * 1024
+POLL_WAIT, RESULT_WAIT, MAX_BODY = 25, 60, 256 * 1024
 
 cv = threading.Condition()
 queue, results = [], {}
@@ -94,9 +94,9 @@ class H(BaseHTTPRequestHandler):
             with cv:
                 if not last_seen or time.time() - last_seen > POLL_WAIT + 35:
                     ago = "ни разу с запуска службы" if not last_seen else time.strftime("в %H:%M %d.%m", time.localtime(last_seen))
-                    return self.send(503, {"ok": False, "text": f"Mac дома не на связи (последний раз {ago}). "
-                                           "Проверьте, что он включён, на зарядке и подключён к домашней сети."})
-                queue.append({"id": cid, "action": r.get("action"), "args": r.get("args") or [], "ts": time.time()})
+                    return self.send(503, {"ok": False, "text": f"Агент дома не на связи (последний раз {ago}). "
+                                           "Он работает на роутере: проверьте, что дома есть интернет и флешка в роутере на месте."})
+                queue.append({"id": cid, "action": r.get("action"), "args": r.get("args") or [], "devices": r.get("devices") or {}, "ts": time.time()})
                 cv.notify_all()
                 deadline = time.time() + RESULT_WAIT
                 while cid not in results and time.time() < deadline:
@@ -104,7 +104,7 @@ class H(BaseHTTPRequestHandler):
                 res = results.pop(cid, None)
                 if res is None:
                     queue[:] = [q for q in queue if q["id"] != cid]   # не выполнять с опозданием
-                    return self.send(504, {"ok": False, "text": "Mac не ответил за 45 секунд — команда отменена. Попробуйте ещё раз."})
+                    return self.send(504, {"ok": False, "text": "Агент дома не ответил за 60 секунд — команда отменена. Попробуйте ещё раз."})
                 return self.send(200, res)
         self.send(404)
 
