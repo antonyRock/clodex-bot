@@ -150,6 +150,10 @@ def resolve(q):
     hit = [h for h in hs if q0 in (h["name"].lower(), h["hostname"].lower())]
     if not hit:
         hit = [h for h in hs if any(q1 in (h[k] or "").lower() for k in ("name", "hostname", "what", "whose"))]
+    if not hit:   # по словам: «ноутбук жены», «телевизор в зале» — каждое слово (без окончания) где-то в описании
+        words = [SYN.get(w, w) for w in re.findall(r"\w+", q0)]
+        stems = [w if len(w) <= 3 else w[:max(3, len(w) - 1)] for w in words]
+        hit = [h for h in hs if all(st in " ".join((h[k] or "").lower() for k in ("name", "hostname", "what", "whose")) for st in stems)]
     if not hit:
         raise LookupError(f"Не нашёл устройство «{q}». Посмотрите список: devices.")
     if len({h["name"] for h in hit}) == 1 and hit[0]["name"] and not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", hit[0]["name"]) \
