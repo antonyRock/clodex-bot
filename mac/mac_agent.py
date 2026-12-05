@@ -89,6 +89,8 @@ def run_task(text):
     cmd = [claude_bin(), "-p", text, "--output-format", "json", "--append-system-prompt", SYSTEM,
            "--permission-mode", "default", "--allowedTools", *allowed, "--disallowedTools", *denied]
     env = {k: v for k, v in os.environ.items() if k not in ("ROUTER_SECRETS",)}
+    # «Не спать» запускает скрипт с коротким PATH — без Homebrew не находится npx для Chrome агента (MCP)
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
     chrome(True)
     try:
         p = subprocess.run(cmd, cwd=WORK, env=env, capture_output=True, text=True, timeout=TASK_TIMEOUT)
