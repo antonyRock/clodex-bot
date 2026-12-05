@@ -141,6 +141,9 @@ def main():
     if any(rel.endswith(("health_ingest.py", "health-ingest.service")) for rel, _ in changes):
         run("systemctl", "enable", "health-ingest")
         run("systemctl", "restart", "health-ingest")
+    if any(rel.endswith(("router_relay.py", "router-relay.service")) for rel, _ in changes):
+        run("systemctl", "enable", "router-relay")   # связь бота с домашним роутером через Mac дома
+        run("systemctl", "restart", "router-relay")
     if any(rel.endswith(("doctor_stats.py", "doctor-stats.service")) for rel, _ in changes):
         run("systemctl", "enable", "doctor-stats")
         run("systemctl", "restart", "doctor-stats")

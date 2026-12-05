@@ -1,0 +1,8 @@
+[Unit]
+Description=Router relay: bot commands for the home router, picked up by the home Mac over HTTPS
+After=network.target
+[Service]
+ExecStart=/usr/bin/python3 /root/tg-bot/router_relay.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
