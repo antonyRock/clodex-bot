@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from datetime import date, datetime, timedelta
@@ -1102,3 +1103,58 @@ def ask_agent(question, conversation="", instructions="", run=None):
         except Exception:  # noqa: BLE001
             pass
         return answer
+
+
+# ---------- Mac-помощник (2026-12-05) ----------
+# Задачи, которые с сервера не сделать (барбершоп: YCLIENTS не пускает сервер; Авито; программы Mac), уходят на Mac владельца
+# через router-relay (bot/router_relay.py → mac/mac_agent.py). Обязательства — только после кнопки «✅ Выполнять» в Telegram.
+MAC_RELAY = os.environ.get("CLODEX_MAC_RELAY") or "http://127.0.0.1:8097"
+
+
+def _mac(path, data=None):
+    req = urllib.request.Request(MAC_RELAY + path, data=None if data is None else json.dumps(data).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=15).read())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read() or b"{}")
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "text": f"Служба связи с Mac ответила {e.code}."}
+    except OSError as e:
+        raise GuardError(f"Служба связи с Mac на сервере не отвечает ({e}).")
+
+
+def mac_send(task, confirm=False, client="приложение"):
+    ext_limit()
+    task = (task or "").strip()
+    if len(task) < 10:
+        raise GuardError("Опиши задачу для Mac полностью: что сделать, дата, время, где (Mac не видит этот разговор).")
+    r = _mac("/mac/enqueue", {"text": task[:8000], "chat": str(TG_CHAT), "src": f"приложение ({client})", "confirm": bool(confirm)})
+    calllog(op="mac_do" if confirm else "mac_ask", ok=bool(r.get("ok")), id=r.get("id"))
+    if not r.get("ok"):
+        raise GuardError(r.get("text") or "Mac не принял задачу.")
+    if r.get("confirm"):
+        return (f"Задача {r['id']} ждёт подтверждения: __ИМЯ_Д__ в Telegram пришла кнопка «✅ Выполнять» (действует 30 минут). "
+                "Mac выполнит только после нажатия. Скажи ему нажать кнопку; результат — clodex_mac_result через 1–3 минуты после нажатия.")
+    ahead = f" Перед ней ещё {r['ahead']}." if r.get("ahead") else ""
+    return (f"Задача {r['id']} отправлена на Mac.{ahead} Обычно 1–3 минуты. Ответ придёт __ИМЯ_Д__ в Telegram; "
+            f"здесь — clodex_mac_result с id {r['id']}, когда он спросит «ну что там?» (не опрашивай в цикле).")
+
+
+def mac_result(task_id=""):
+    tid = re.sub(r"[^a-z0-9]", "", (task_id or "").lower())[:12]
+    st = _mac("/mac/status")
+    head = ("💻 Mac на связи" if st.get("online") else "💤 Mac не на связи (программа «Не спать» закрыта или Mac выключен)")
+    r = _mac("/mac/task" + (f"?id={tid}" if tid else ""))
+    items = r if isinstance(r, list) else ([r] if r.get("state") else [])
+    if not items:
+        return head + "\n" + (r.get("text") if isinstance(r, dict) and r.get("text") else "Задач для Mac пока не было.")
+    out = [head]
+    for t in items:
+        line = f"\n{t['id']} — {t.get('state', '?')} ({'обязательство' if t.get('confirm') else 'узнать'}, от {t.get('src', '?')})\nЗадача: {str(t.get('text', ''))[:300]}"
+        if t.get("answer"):
+            line += f"\nОтвет Mac:\n{t['answer']}"
+        out.append(line)
+    return "\n".join(out)
+

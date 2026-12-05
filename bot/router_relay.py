@@ -18,11 +18,17 @@ Mac-помощник (2026-12-05, mac/mac_agent.py): задачи, которы�
 Отдельная очередь, тот же ключ. Задача идёт минуты, поэтому бот не ждёт: ответ забирает позже.
   GET  /api/mac/poll   — Mac ждёт задачу до 25 с (снаружи, по ключу)
   POST /api/mac/result — Mac возвращает {"id", "ok", "text"} (снаружи, по ключу)
-  POST /mac/enqueue    — {"text"} → сразу {"ok", "id"} или 503, если Mac не на связи (изнутри, mac_cmd.py)
-  GET  /mac/done       — готовые ответы, забираются один раз (изнутри, бот)
+  POST /mac/enqueue    — {"text", "chat", "src", "confirm"} → сразу {"ok", "id"} или 503, если Mac не на связи
+                         (изнутри: mac_cmd.py бота и MCP Clodex). confirm=true — обязательство (записать, купить):
+                         задача ждёт кнопку «✅ Выполнять» в Telegram и только потом уходит на Mac
+  POST /mac/confirm    — {"id", "token", "ok"} — нажата кнопка (изнутри, только бот: одноразовый токен есть лишь в кнопке)
+  GET  /mac/done       — готовые ответы и запросы подтверждения, забираются один раз (изнутри, бот)
+  GET  /mac/task?id=   — состояние и ответ задачи; без id — последние (изнутри, MCP Clodex)
   GET  /mac/status     — на связи ли Mac, что выполняет, сколько в очереди (изнутри)
+Подтверждение кнопкой, а не словами в тексте (решение владельца 2026-12-05): слова «владелец подтвердил» может
+подделать вредное письмо, которое прочитала модель; кнопку в Telegram нажимает только человек.
 """
-import hmac, itertools, json, os, threading, time
+import hmac, itertools, json, os, secrets, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8097
@@ -34,7 +40,23 @@ queue, results = [], {}
 ids = itertools.count(1)
 last_seen = 0.0
 MAC_BUSY_MAX = 20 * 60                       # задача на Mac дольше 20 мин — считаем, что он пропал
-mac = {"queue": [], "done": [], "running": None, "seen": 0.0}   # running: {"id", "text", "since"}
+CONFIRM_TTL = 30 * 60                         # кнопка «Выполнять» действует 30 мин
+mac = {"queue": [], "done": [], "running": None, "seen": 0.0,   # running: {"id", "text", "chat", "since"}
+       "pending": {},                        # id → задача, ждущая кнопки (с одноразовым токеном)
+       "tasks": {}}                          # id → {"state", "text", "src", "confirm", "answer", "ok", "t"} — последние 30
+
+
+def mac_track(cid, **kw):
+    t = mac["tasks"].setdefault(cid, {"t": time.time()})
+    t.update(kw)
+    for k in sorted(mac["tasks"], key=lambda k: mac["tasks"][k]["t"])[:-30]:
+        mac["tasks"].pop(k)
+
+
+def mac_finish(cid, ok, text, task="", chat=""):
+    mac["done"].append({"kind": "result", "id": cid, "ok": ok, "task": task, "chat": chat, "text": text,
+                        "src": mac["tasks"].get(cid, {}).get("src", "")})
+    mac_track(cid, state="готово" if ok else "не получилось", ok=ok, answer=text)
 
 
 def mac_online():
@@ -87,9 +109,9 @@ class H(BaseHTTPRequestHandler):
             with cv:
                 mac["seen"] = time.time()
                 if mac["running"]:   # Mac снова спрашивает — прошлую задачу он бросил (перезапуск)
-                    mac["done"].append({"id": mac["running"]["id"], "ok": False, "task": mac["running"]["text"],
-                                        "chat": mac["running"]["chat"],
-                                        "text": "Mac перезапустился посреди задачи — она не доделана. Повторите, если нужно."})
+                    run = mac["running"]
+                    mac_finish(run["id"], False, "Mac перезапустился посреди задачи — она не доделана. Повторите, если нужно.",
+                               run["text"], run["chat"])
                     mac["running"] = None
                 while not mac["queue"] and time.time() < deadline:
                     cv.wait(deadline - time.time())
@@ -98,11 +120,21 @@ class H(BaseHTTPRequestHandler):
                     return self.send(204)
                 t = mac["queue"].pop(0)
                 mac["running"] = {"id": t["id"], "text": t["text"], "chat": t["chat"], "since": time.time()}
-                return self.send(200, {k: t[k] for k in ("id", "text", "ts")})
+                mac_track(t["id"], state="выполняется")
+                return self.send(200, {"id": t["id"], "text": t["text"], "ts": t["ts"], "confirmed": bool(t.get("confirmed"))})
         if self.path == "/mac/done" and self.local():
             with cv:
                 out, mac["done"] = mac["done"], []
             return self.send(200, out)
+        if self.path.startswith("/mac/task") and self.local():
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            cid = (q.get("id") or [""])[0]
+            with cv:
+                if cid:
+                    t = mac["tasks"].get(cid)
+                    return self.send(200 if t else 404, {"id": cid, **t} if t else {"text": f"Задачи {cid} нет (служба перезапускалась или id неверный)."})
+                last = sorted(mac["tasks"].items(), key=lambda kv: -kv[1]["t"])[:5]
+                return self.send(200, [{"id": k, **v} for k, v in last])
         if self.path == "/mac/status" and self.local():
             with cv:
                 run = mac["running"]
@@ -133,9 +165,8 @@ class H(BaseHTTPRequestHandler):
             r = self.body()
             with cv:
                 run = mac["running"] if mac["running"] and mac["running"]["id"] == str(r.get("id")) else None
-                mac["done"].append({"id": str(r.get("id")), "ok": bool(r.get("ok")), "task": run["text"] if run else "",
-                                    "chat": run["chat"] if run else "",
-                                    "text": str(r.get("text", ""))[:20000]})
+                mac_finish(str(r.get("id")), bool(r.get("ok")), str(r.get("text", ""))[:20000],
+                           run["text"] if run else "", run["chat"] if run else "")
                 if run:
                     mac["running"] = None
                 mac["seen"] = time.time()
@@ -151,10 +182,40 @@ class H(BaseHTTPRequestHandler):
                     return self.send(503, {"ok": False, "text": f"Mac не на связи (последний раз {ago}): программа «Не спать» "
                                            "закрыта или Mac выключен. Задачу не отправил."})
                 cid = "m" + str(next(ids))
-                mac["queue"].append({"id": cid, "text": text, "ts": time.time(), "chat": str(r.get("chat") or "")})
+                item = {"id": cid, "text": text, "ts": time.time(), "chat": str(r.get("chat") or ""), "confirmed": False}
+                src = str(r.get("src") or "бот")[:40]
+                if r.get("confirm"):
+                    tok = secrets.token_hex(8)
+                    mac["pending"][cid] = {**item, "token": tok}
+                    mac["done"].append({"kind": "confirm", "id": cid, "token": tok, "text": text, "chat": item["chat"], "src": src})
+                    mac_track(cid, state="ждёт кнопку «Выполнять» в Telegram", text=text, src=src, confirm=True)
+                    return self.send(200, {"ok": True, "id": cid, "confirm": True})
+                mac["queue"].append(item)
+                mac_track(cid, state="в очереди", text=text, src=src, confirm=False)
                 ahead = len(mac["queue"]) - 1 + (1 if mac["running"] else 0)
                 cv.notify_all()
             return self.send(200, {"ok": True, "id": cid, "ahead": ahead})
+        if self.path == "/mac/confirm" and self.local():
+            r = self.body()
+            cid = str(r.get("id") or "")
+            with cv:
+                p = mac["pending"].get(cid)
+                if not p or not hmac.compare_digest(str(r.get("token") or "").encode(), p["token"].encode()):
+                    return self.send(404, {"ok": False, "text": "Эта кнопка уже не действует."})
+                mac["pending"].pop(cid)
+                if not r.get("ok"):
+                    mac_track(cid, state="отменено владельцем")
+                    return self.send(200, {"ok": True, "text": "❌ Отменено, Mac ничего не делал."})
+                if time.time() - p["ts"] > CONFIRM_TTL:
+                    mac_track(cid, state="кнопка устарела")
+                    return self.send(410, {"ok": False, "text": "Кнопка устарела (прошло больше 30 минут) — попросите ещё раз."})
+                if not mac_online():
+                    mac_track(cid, state="не отправлено: Mac не на связи")
+                    return self.send(503, {"ok": False, "text": "Mac не на связи — задачу не отправил. Откройте «Не спать» и попросите ещё раз."})
+                mac["queue"].append({**{k: v for k, v in p.items() if k != "token"}, "ts": time.time(), "confirmed": True})
+                mac_track(cid, state="подтверждено, в очереди")
+                cv.notify_all()
+            return self.send(200, {"ok": True, "text": "✅ Подтверждено — Mac выполняет, ответ придёт сюда."})
         if self.path == "/result":
             if not self.keyed():
                 return self.send(403)

@@ -425,6 +425,17 @@ class TestServer(Base):
     def run_async(self, coro):
         return asyncio.new_event_loop().run_until_complete(coro)
 
+    def test_speaker_no_mac(self):
+        """Колонке Mac-помощник закрыт, даже если ей разрешена запись."""
+        import clodex_server as S
+        from unittest import mock
+        tok = mock.Mock(claims={"login": os.environ.get("CLODEX_ALLOWED_LOGIN", "owner"), "client": "speaker"})
+        with mock.patch.dict(os.environ, {"CLODEX_ALLOWED_LOGIN": tok.claims["login"], "CLODEX_SPEAKER_WRITE": "1"}), \
+                mock.patch.object(S, "get_access_token", return_value=tok):
+            with self.assertRaises(Exception):
+                S.owner_check("clodex_mac_do")
+            S.owner_check("clodex_write")   # запись колонке с флагом — как раньше
+
     def test_tools_listed(self):
         from fastmcp import Client
 
@@ -432,7 +443,7 @@ class TestServer(Base):
             async with Client(self.mcp) as c:
                 return await c.list_tools()
         tools = {t.name: t for t in self.run_async(go())}
-        self.assertEqual(len(tools), 20)
+        self.assertEqual(len(tools), 23)   # +3 Mac-помощника (2026-12-05)
         for name in ("clodex_start", "clodex_read", "clodex_search", "clodex_tasks", "clodex_list", "clodex_status", "clodex_reminders"):
             self.assertTrue(tools[name].annotations.readOnlyHint, name)
         for name in ("clodex_edit", "clodex_write", "clodex_append", "clodex_move"):
