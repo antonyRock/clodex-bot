@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Задачи для Mac-помощника из бота. Выполняет Mac дома (mac/mac_agent.py) через router_relay.py.
+
+  mac_cmd.py ask "<задача>"   — отправить задачу на Mac; ответ Mac бот пришлёт отдельным сообщением
+  mac_cmd.py status           — на связи ли Mac, что он сейчас делает
+
+Задача — полный самостоятельный текст: Mac не видит переписку с ботом (что сделать, даты, мастер,
+подтвердил ли владелец конкретный вариант).
+"""
+import json, os, sys, urllib.error, urllib.request
+
+URL = "http://127.0.0.1:8097"
+
+
+def call(path, data=None):
+    req = urllib.request.Request(URL + path, data=None if data is None else json.dumps(data).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=15).read())
+    except urllib.error.HTTPError as e:
+        return json.loads(e.read() or b"{}")
+    except OSError as e:
+        return {"ok": False, "text": f"Служба связи с Mac на сервере не отвечает ({e})."}
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["status"]:
+        r = call("/mac/status")
+        if "online" not in r:
+            print(r.get("text", "Нет ответа."))
+            return sys.exit(1)
+        line = "💻 Mac на связи" if r["online"] else "💤 Mac не на связи (программа «Не спать» закрыта или Mac выключен)"
+        if r.get("running"):
+            line += f"; выполняет задачу {r['running']['min']} мин: {r['running']['text']}"
+        if r.get("queued"):
+            line += f"; в очереди ещё {r['queued']}"
+        print(line)
+        return
+    if a[:1] == ["ask"] and len(a) > 1:
+        r = call("/mac/enqueue", {"text": " ".join(a[1:]), "chat": os.environ.get("MAC_CHAT", "")})
+        if r.get("ok"):
+            wait = f" Перед ней ещё {r['ahead']}." if r.get("ahead") else ""
+            print(f"Задача {r['id']} отправлена на Mac.{wait} Ответ Mac бот пришлёт отдельным сообщением, обычно через 2–5 минут.")
+            return
+        print(r.get("text") or "Пустой ответ.")
+        return sys.exit(1)
+    print(__doc__)
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

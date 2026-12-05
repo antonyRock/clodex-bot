@@ -13,6 +13,14 @@
   GET  /status             — когда Mac последний раз выходил на связь
 Ключ — /root/.config/router-relay.token (тот же записан в Доступы.md и в настройках агента на Mac).
 Очередь в памяти: при перезапуске службы неотправленные команды теряются — бот просто повторит.
+
+Mac-помощник (2026-12-05, mac/mac_agent.py): задачи, которые бот не может сделать с сервера (барбершоп, Авито…).
+Отдельная очередь, тот же ключ. Задача идёт минуты, поэтому бот не ждёт: ответ забирает позже.
+  GET  /api/mac/poll   — Mac ждёт задачу до 25 с (снаружи, по ключу)
+  POST /api/mac/result — Mac возвращает {"id", "ok", "text"} (снаружи, по ключу)
+  POST /mac/enqueue    — {"text"} → сразу {"ok", "id"} или 503, если Mac не на связи (изнутри, mac_cmd.py)
+  GET  /mac/done       — готовые ответы, забираются один раз (изнутри, бот)
+  GET  /mac/status     — на связи ли Mac, что выполняет, сколько в очереди (изнутри)
 """
 import hmac, itertools, json, os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +33,15 @@ cv = threading.Condition()
 queue, results = [], {}
 ids = itertools.count(1)
 last_seen = 0.0
+MAC_BUSY_MAX = 20 * 60                       # задача на Mac дольше 20 мин — считаем, что он пропал
+mac = {"queue": [], "done": [], "running": None, "seen": 0.0}   # running: {"id", "text", "since"}
+
+
+def mac_online():
+    m = mac
+    if m["running"] and time.time() - m["running"]["since"] < MAC_BUSY_MAX:
+        return True
+    return bool(m["seen"]) and time.time() - m["seen"] < POLL_WAIT + 35
 
 
 def token():
@@ -63,6 +80,36 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         global last_seen
+        if self.path == "/mac/poll":
+            if not self.keyed():
+                return self.send(403)
+            deadline = time.time() + POLL_WAIT
+            with cv:
+                mac["seen"] = time.time()
+                if mac["running"]:   # Mac снова спрашивает — прошлую задачу он бросил (перезапуск)
+                    mac["done"].append({"id": mac["running"]["id"], "ok": False, "task": mac["running"]["text"],
+                                        "chat": mac["running"]["chat"],
+                                        "text": "Mac перезапустился посреди задачи — она не доделана. Повторите, если нужно."})
+                    mac["running"] = None
+                while not mac["queue"] and time.time() < deadline:
+                    cv.wait(deadline - time.time())
+                mac["seen"] = time.time()
+                if not mac["queue"]:
+                    return self.send(204)
+                t = mac["queue"].pop(0)
+                mac["running"] = {"id": t["id"], "text": t["text"], "chat": t["chat"], "since": time.time()}
+                return self.send(200, {k: t[k] for k in ("id", "text", "ts")})
+        if self.path == "/mac/done" and self.local():
+            with cv:
+                out, mac["done"] = mac["done"], []
+            return self.send(200, out)
+        if self.path == "/mac/status" and self.local():
+            with cv:
+                run = mac["running"]
+                return self.send(200, {"online": mac_online(), "ago": round(time.time() - mac["seen"]) if mac["seen"] else None,
+                                       "running": run and {"id": run["id"], "text": run["text"][:200],
+                                                           "min": round((time.time() - run["since"]) / 60)},
+                                       "queued": len(mac["queue"])})
         if self.path == "/poll":
             if not self.keyed():
                 return self.send(403)
@@ -80,6 +127,34 @@ class H(BaseHTTPRequestHandler):
         self.send(404)
 
     def do_POST(self):
+        if self.path == "/mac/result":
+            if not self.keyed():
+                return self.send(403)
+            r = self.body()
+            with cv:
+                run = mac["running"] if mac["running"] and mac["running"]["id"] == str(r.get("id")) else None
+                mac["done"].append({"id": str(r.get("id")), "ok": bool(r.get("ok")), "task": run["text"] if run else "",
+                                    "chat": run["chat"] if run else "",
+                                    "text": str(r.get("text", ""))[:20000]})
+                if run:
+                    mac["running"] = None
+                mac["seen"] = time.time()
+            return self.send(200, {"ok": True})
+        if self.path == "/mac/enqueue" and self.local():
+            r = self.body()
+            text = str(r.get("text") or "").strip()[:8000]
+            if not text:
+                return self.send(400, {"ok": False, "text": "Пустая задача."})
+            with cv:
+                if not mac_online():
+                    ago = time.strftime("в %H:%M %d.%m", time.localtime(mac["seen"])) if mac["seen"] else "ни разу с запуска службы"
+                    return self.send(503, {"ok": False, "text": f"Mac не на связи (последний раз {ago}): программа «Не спать» "
+                                           "закрыта или Mac выключен. Задачу не отправил."})
+                cid = "m" + str(next(ids))
+                mac["queue"].append({"id": cid, "text": text, "ts": time.time(), "chat": str(r.get("chat") or "")})
+                ahead = len(mac["queue"]) - 1 + (1 if mac["running"] else 0)
+                cv.notify_all()
+            return self.send(200, {"ok": True, "id": cid, "ahead": ahead})
         if self.path == "/result":
             if not self.keyed():
                 return self.send(403)
