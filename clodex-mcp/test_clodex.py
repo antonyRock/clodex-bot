@@ -443,7 +443,7 @@ class TestServer(Base):
             async with Client(self.mcp) as c:
                 return await c.list_tools()
         tools = {t.name: t for t in self.run_async(go())}
-        self.assertEqual(len(tools), 23)   # +3 Mac-помощника (2026-12-05)
+        self.assertEqual(len(tools), 24)   # +3 Mac-помощника (2026-12-05), +clodex_youtube (2026-12-07)
         for name in ("clodex_start", "clodex_read", "clodex_search", "clodex_tasks", "clodex_list", "clodex_status", "clodex_reminders"):
             self.assertTrue(tools[name].annotations.readOnlyHint, name)
         for name in ("clodex_edit", "clodex_write", "clodex_append", "clodex_move"):
