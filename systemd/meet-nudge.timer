@@ -1,0 +1,8 @@
+[Unit]
+Description=Meetings: prepare questions / send results, 10:00 and 19:00 MSK
+[Timer]
+OnCalendar=*-*-* 10:00:00
+OnCalendar=*-*-* 19:00:00
+Persistent=false
+[Install]
+WantedBy=timers.target

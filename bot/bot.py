@@ -928,6 +928,34 @@ def with_nudge(msg, text):
             "Если сообщение не про эту задачу — просто ответь на него.]\n\n") + text
 
 
+MEET_LAST = f"{BASE}/meet_nudge_last.json"   # пишет meet_nudge.py после напоминания о встречах
+
+
+def with_meet(msg, text):
+    """Ответ на напоминание о встречах (meet_nudge.py): реплай или сообщение в течение 3 часов после."""
+    try:
+        b = json.load(open(MEET_LAST, encoding="utf-8"))
+    except Exception:
+        return text
+    reply = (msg.get("reply_to_message") or {}).get("message_id") == b.get("message_id")
+    try:
+        recent = datetime.now() - datetime.fromisoformat(b["sent"]) < timedelta(hours=3)
+    except Exception:
+        recent = False
+    if not b.get("items") or not (reply or recent):
+        return text
+    kinds = {"prep": "повестки нет", "summary": "прошла, итогов нет"}
+    items = "\n".join(f"{m['n']}. {m['id']} · {m['date']} · {m['title']} — {kinds[m['kind']]}" for m in b["items"])
+    return (f"[Возможно, это ответ на напоминание о встречах ({b['sent']}):\n{items}\n"
+            "Если сообщение про них: «да» / номер у встречи без повестки — сделай повестку по скиллу "
+            "`04_Системные файлы/17_Скиллы/povestka-vstrechi/SKILL.md`; расшифровка — разбор по скиллу "
+            "`04_Системные файлы/17_Скиллы/razbor-vstrechi/SKILL.md`; рассказ голосом или текстом, что решили, — "
+            "итоги в папку встречи и строку `итог:` записи, запись закрой [x] (правила — "
+            "`04_Системные файлы/18_Встречи и отчёты.md`, «Цикл встречи»); «не было» / «перенесли» — отмени или перенеси запись. "
+            "Новые задачи из итогов — только списком «Поставить задачи?». Проверку задач и пульты бот запустит сам. "
+            "Встречу называй текстом, без номера. Если сообщение не про встречи — просто ответь на него.]\n\n") + text
+
+
 TG_TASKS_LAST = "/root/Claude_кэш/tg-live/review_last.json"   # пишет /root/tg-reader/review.py после «Поставить задачи?»
 
 
@@ -1309,7 +1337,7 @@ def handle(msg):
         return send(chat, "Отменил, письмо не отправлено.")
     if text:
         body, target = with_reply(chat, msg, text)
-        return jobs.put((chat, with_tgtasks(msg, with_nudge(msg, with_brief(msg, body))), target))
+        return jobs.put((chat, with_tgtasks(msg, with_meet(msg, with_nudge(msg, with_brief(msg, body)))), target))
     voice = msg.get("voice") or msg.get("audio") or msg.get("video_note")
     if voice:
         try:
@@ -1326,7 +1354,7 @@ def handle(msg):
             return send(chat, "Голосовое пустое или неразборчивое.")
         send(chat, f"🎙 {said}")
         body, target = with_reply(chat, msg, (caption + "\n" if caption else "") + said)
-        return jobs.put((chat, with_tgtasks(msg, with_nudge(msg, with_brief(msg, body))), target))
+        return jobs.put((chat, with_tgtasks(msg, with_meet(msg, with_nudge(msg, with_brief(msg, body)))), target))
     fid, name = None, None
     if msg.get("photo"):
         fid = msg["photo"][-1]["file_id"]
