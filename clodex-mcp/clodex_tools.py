@@ -1000,9 +1000,11 @@ def _move_to_project(lines, b, project, projects):
 
 
 def task_web(op, rid, fields=None, expect=None):
-    """Одна правка с пульта. op: close | cancel | edit (fields: title, due, status, project, note). Возвращает свежие поля дела.
+    """Одна правка с пульта. op: close | cancel | edit (fields: title, due, status, project, note, kind). Возвращает свежие поля дела.
     note — итог одной строкой (2026-12-11, «номер заявки в Jira»): у закрытия — в строку «закрыта: дата — итог»,
-    у правки — строкой «заметка: дата — итог» под делом."""
+    у правки — строкой «заметка: дата — итог» под делом.
+    kind — вид записи (2026-12-11, «перемещать задачу в веху», вариант B): mile — строка «вид: веха» под делом,
+    task — строку «вид:» убрать. Встречу в задачу или веху с пульта не превращаем."""
     fields = fields or {}
     note = one_line(fields.get("note", ""))[:300]
     if "·" in note:
@@ -1013,6 +1015,9 @@ def task_web(op, rid, fields=None, expect=None):
     with _task_lock:
         real, text, lines, b, cur = _exact_task(rid)
         _check_expect(cur, expect)
+        vid = next((i for i in range(b[0] + 1, b[1]) if re.match(r"^  - вид:", lines[i])), None)
+        vkind = lines[vid].split(":", 1)[1].strip() if vid is not None else "задача"
+        cur["kind"] = {"веха": "mile", "задача": "task"}.get(vkind, "other")
         if op in ("close", "cancel"):
             task_close(rid.strip().upper(), note=note, cancel=(op == "cancel"), run=noop)
             rebuild_later()
@@ -1040,8 +1045,24 @@ def task_web(op, rid, fields=None, expect=None):
                 if p != "—" and PROJECT_SPHERE.get(projects[p][1], here) != here:
                     raise GuardError("Этот проект из другой сферы (личное, работа, система) — перенесите дело через бота.")
             new["project"] = p
+        if "kind" in fields:
+            if fields["kind"] not in ("mile", "task"):
+                raise GuardError("Вид — задача или веха.")
+            if cur["kind"] == "other" and fields["kind"] != cur["kind"]:
+                raise GuardError("Это встреча — её вид меняют через бота.")
+            new["kind"] = fields["kind"]
         if new == cur and not note:
             return {"ok": True, "rid": rid, "op": op, "task": new, "same": True}
+        if new["kind"] != cur["kind"]:
+            if new["kind"] == "mile":
+                if vid is not None:
+                    lines[vid] = "  - вид: веха"
+                else:
+                    lines.insert(b[0] + 1, "  - вид: веха")
+                    b = (b[0], b[1] + 1, b[2])
+            elif vid is not None:
+                del lines[vid]
+                b = (b[0], b[1] - 1, b[2])
         if note:
             lines.insert(b[1], f"  - заметка: {now().date().isoformat()} — {note}")
             b = (b[0], b[1] + 1, b[2])

@@ -301,7 +301,7 @@ def add_web_routes(mcp):
             fields, expect = it.get("fields") or {}, it.get("expect") or {}
             if not isinstance(fields, dict) or not isinstance(expect, dict):
                 raise ValueError
-            return op, rid, {k: str(v) for k, v in fields.items() if k in ("title", "due", "status", "project", "note")}, \
+            return op, rid, {k: str(v) for k, v in fields.items() if k in ("title", "due", "status", "project", "note", "kind")}, \
                 {k: str(v) for k, v in expect.items() if k in ("title", "due", "status")}
         try:
             body = await request.json()

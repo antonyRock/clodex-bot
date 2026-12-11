@@ -655,6 +655,18 @@ class TestPultWeb(Base):
         a = self.txt(self.ap)
         self.assertRegex(a, r"- \[x\] Л-030[^\n]*\n  - с кем: Stanley\n  - заметка: [^\n]*\n  - закрыта: \d{4}-\d{2}-\d{2} — Jira PAY-1234")
 
+    def test_kind(self):
+        r = T.task_web("edit", "Л-030", {"kind": "mile"})
+        self.assertEqual(r["task"]["kind"], "mile")
+        self.assertIn("- [ ] Л-030 · 2026-11-20 · t6d · Прислать Стэнли характеристики · __ИМЯ__\n  - вид: веха\n  - с кем: Stanley", self.txt(self.lp))
+        self.assertTrue(T.task_web("edit", "Л-030", {"kind": "mile"}).get("same"))
+        T.task_web("edit", "Л-030", {"kind": "task", "due": "2026-12-01", "note": "не веха"})
+        t = self.txt(self.lp)
+        self.assertNotIn("вид: веха", t)
+        self.assertIn("- [ ] Л-030 · 2026-12-01 · t6d · Прислать Стэнли характеристики · __ИМЯ__\n  - с кем: Stanley\n  - заметка: ", t)
+        with self.assertRaises(T.GuardError):
+            T.task_web("edit", "Л-030", {"kind": "meet"})
+
     def test_route_batch(self):
         import clodex_server as S
         from starlette.testclient import TestClient
