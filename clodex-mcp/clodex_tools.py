@@ -1000,8 +1000,13 @@ def _move_to_project(lines, b, project, projects):
 
 
 def task_web(op, rid, fields=None, expect=None):
-    """Одна правка с пульта. op: close | cancel | edit (fields: title, due, status, project). Возвращает свежие поля дела."""
+    """Одна правка с пульта. op: close | cancel | edit (fields: title, due, status, project, note). Возвращает свежие поля дела.
+    note — итог одной строкой (2026-12-11, «номер заявки в Jira»): у закрытия — в строку «закрыта: дата — итог»,
+    у правки — строкой «заметка: дата — итог» под делом."""
     fields = fields or {}
+    note = one_line(fields.get("note", ""))[:300]
+    if "·" in note:
+        note = note.replace("·", ",")
     if op not in ("close", "cancel", "edit"):
         raise GuardError("Неизвестное действие.")
     noop = lambda: (True, [])   # noqa: E731 — пересборка отдельно, одна на серию нажатий
@@ -1009,7 +1014,7 @@ def task_web(op, rid, fields=None, expect=None):
         real, text, lines, b, cur = _exact_task(rid)
         _check_expect(cur, expect)
         if op in ("close", "cancel"):
-            task_close(rid.strip().upper(), cancel=(op == "cancel"), run=noop)
+            task_close(rid.strip().upper(), note=note, cancel=(op == "cancel"), run=noop)
             rebuild_later()
             return {"ok": True, "rid": rid, "op": op}
         new = dict(cur)
@@ -1035,8 +1040,11 @@ def task_web(op, rid, fields=None, expect=None):
                 if p != "—" and PROJECT_SPHERE.get(projects[p][1], here) != here:
                     raise GuardError("Этот проект из другой сферы (личное, работа, система) — перенесите дело через бота.")
             new["project"] = p
-        if new == cur:
+        if new == cur and not note:
             return {"ok": True, "rid": rid, "op": op, "task": new, "same": True}
+        if note:
+            lines.insert(b[1], f"  - заметка: {now().date().isoformat()} — {note}")
+            b = (b[0], b[1] + 1, b[2])
         lines[b[0]] = f"- [{WEB_STATUS[new['status']]}] {rid.strip().upper()} · {new['due']} · {new['project']} · {new['title']} · {new['who']}"
         if new["project"] != cur["project"]:
             lines = _move_to_project(lines, b, new["project"], projects or _projects())

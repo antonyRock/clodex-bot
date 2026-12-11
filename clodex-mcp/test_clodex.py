@@ -643,6 +643,18 @@ class TestPultWeb(Base):
             with self.assertRaises(GuardError):
                 T.task_web_batch(bad)
 
+    def test_note(self):
+        T.task_web("edit", "Л-031", {"note": "  написал на склад,\n ждём · до пятницы "})
+        self.assertIn("- [?] Л-031 · без срока · t6d · Дождаться ответа склада · Настя\n  - заметка: ", self.txt(self.lp))
+        self.assertIn("— написал на склад, ждём , до пятницы", self.txt(self.lp))
+        T.task_web("edit", "Л-030", {"due": "2026-12-07", "note": "перенёс по просьбе Стэнли"})
+        t = self.txt(self.lp)
+        self.assertIn("- [ ] Л-030 · 2026-12-07 · t6d · Прислать Стэнли характеристики · __ИМЯ__\n  - с кем: Stanley\n  - заметка: ", t)
+        r = T.task_web_batch([{"op": "close", "rid": "Л-030", "fields": {"note": "Jira PAY-1234"}}])
+        self.assertTrue(r["results"][0]["ok"])
+        a = self.txt(self.ap)
+        self.assertRegex(a, r"- \[x\] Л-030[^\n]*\n  - с кем: Stanley\n  - заметка: [^\n]*\n  - закрыта: \d{4}-\d{2}-\d{2} — Jira PAY-1234")
+
     def test_route_batch(self):
         import clodex_server as S
         from starlette.testclient import TestClient
