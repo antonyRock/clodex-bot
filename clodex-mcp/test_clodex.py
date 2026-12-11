@@ -604,6 +604,65 @@ class TestPultWeb(Base):
             self.assertEqual(c.post("/api/tasks", headers=ok, json={"op": "close", "rid": "Л-030", "fields": [1]}).status_code, 400)
         self.assertIn("Л-030 · 2026-12-02", self.txt(self.lp))
 
+    def reg(self):
+        put("03_Проекты/00_Реестр проектов.md", "| Код | Название | Сфера |\n|---|---|---|\n| t6d | T6D | Личный |\n"
+            "| odm | ODM XC TECH | Личный |\n| agent | Облачный агент | Система |\n")
+
+    def test_project_move(self):
+        self.reg()
+        T.task_web("edit", "Л-030", {"project": "odm", "due": "2026-12-05"}, {"due": "2026-11-20"})
+        t = self.txt(self.lp)
+        self.assertIn("## odm — ODM XC TECH\n\n- [ ] Л-030 · 2026-12-05 · odm · Прислать Стэнли характеристики · __ИМЯ__\n  - с кем: Stanley", t)
+        self.assertIn("## t6d — T6D\n\n- [?] Л-031", t)                       # соседнее дело осталось в своей группе
+        T.task_web("edit", "Л-031", {"project": "odm"})                         # группа уже есть — в её конец
+        t = self.txt(self.lp)
+        self.assertLess(t.index("Л-030"), t.index("Л-031"))
+        self.assertIn("- [?] Л-031 · без срока · odm ·", t)
+        self.assertEqual(t.count("## odm — "), 1)
+        for bad in ("nope", "agent"):                                           # нет в реестре; другая сфера
+            with self.assertRaises(GuardError, msg=bad):
+                T.task_web("edit", "Л-030", {"project": bad})
+        self.assertTrue(T.task_web("edit", "Л-030", {"project": "odm"})["same"])
+
+    def test_batch(self):
+        self.reg()
+        r = T.task_web_batch([
+            {"op": "close", "rid": "Л-030", "expect": {"due": "2026-11-20"}},
+            {"op": "edit", "rid": "Л-031", "fields": {"due": "2026-12-09", "status": "progress"}, "expect": {"status": "wait"}},
+            {"op": "close", "rid": "Л-029"},                                      # уже в архиве — ошибка, остальные идут дальше
+            {"op": "edit", "rid": "Л-099", "fields": {"due": ""}},
+            {"op": "edit", "rid": "Л-031", "fields": {"title": "ой"}}])
+        self.assertEqual((r["done"], r["failed"]), (2, 3))
+        self.assertEqual([x["ok"] for x in r["results"]], [True, True, False, False, False])
+        self.assertEqual([x.get("code") for x in r["results"]][2:], [409, 409, 400])
+        t = self.txt(self.lp)
+        self.assertNotIn("Л-030", t)
+        self.assertIn("- [/] Л-031 · 2026-12-09 · t6d · Дождаться ответа склада · Настя", t)
+        self.assertIn("- [x] Л-030", self.txt(self.ap))
+        for bad in ([], "x", [{"op": "close"}] * (T.WEB_BATCH_MAX + 1)):
+            with self.assertRaises(GuardError):
+                T.task_web_batch(bad)
+
+    def test_route_batch(self):
+        import clodex_server as S
+        from starlette.testclient import TestClient
+        self.reg()
+        app = S.build(None).http_app(path="/mcp")
+        ok = {"X-Clodex-Pult": "1", "Sec-Fetch-Site": "same-origin"}
+        with TestClient(app) as c:
+            r = c.post("/api/tasks", headers=ok, json={"op": "batch", "items": [
+                {"op": "edit", "rid": "Л-030", "fields": {"project": "odm", "who": "чужое поле"}, "expect": {"due": "2026-11-20"}},
+                {"op": "cancel", "rid": "Л-031"}]})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["done"], 2)
+            self.assertEqual(c.post("/api/tasks", headers=ok, json={"op": "batch", "items": "x"}).status_code, 400)
+            self.assertEqual(c.post("/api/tasks", headers=ok, json={"op": "batch", "items": []}).status_code, 400)
+            self.assertEqual(c.post("/api/tasks", headers=ok, json=[1]).status_code, 400)
+        t = self.txt(self.lp)
+        self.assertIn("- [ ] Л-030 · 2026-11-20 · odm · Прислать Стэнли характеристики · __ИМЯ__", t)
+        self.assertNotIn("чужое", t)
+        self.assertIn("- [-] Л-031", self.txt(self.ap))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -293,18 +293,43 @@ def add_web_routes(mcp):
             return deny("Запрос не со страницы пульта.", 403)
         if request.method == "GET":                      # страница проверяет, включены ли кнопки
             return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
-        if int(request.headers.get("content-length") or 0) > 8000:
+        if int(request.headers.get("content-length") or 0) > 120000:
             return deny("Слишком длинный запрос.", 413)
-        try:
-            body = await request.json()
-            op, rid = str(body.get("op", "")), str(body.get("rid", ""))
-            fields, expect = body.get("fields") or {}, body.get("expect") or {}
+
+        def clean(it):
+            op, rid = str(it.get("op", "")), str(it.get("rid", ""))
+            fields, expect = it.get("fields") or {}, it.get("expect") or {}
             if not isinstance(fields, dict) or not isinstance(expect, dict):
                 raise ValueError
-            fields = {k: str(v) for k, v in fields.items() if k in ("title", "due", "status")}
-            expect = {k: str(v) for k, v in expect.items() if k in ("title", "due", "status")}
+            return op, rid, {k: str(v) for k, v in fields.items() if k in ("title", "due", "status", "project")}, \
+                {k: str(v) for k, v in expect.items() if k in ("title", "due", "status")}
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError
+            if body.get("op") == "batch":                 # пакет: «Применить» на пульте (2026-12-11)
+                items = body.get("items")
+                if not isinstance(items, list) or not all(isinstance(x, dict) for x in items):
+                    raise ValueError
+                items = [dict(zip(("op", "rid", "fields", "expect"), clean(x))) for x in items]
+            else:
+                if int(request.headers.get("content-length") or 0) > 8000:
+                    return deny("Слишком длинный запрос.", 413)
+                op, rid, fields, expect = clean(body)
         except Exception:  # noqa: BLE001
             return deny("Неверный запрос.", 400)
+        if body.get("op") == "batch":
+            detail = f"batch {len(items)}"
+            try:
+                res = await asyncio.to_thread(T.task_web_batch, items)
+            except T.GuardError as e:
+                T.calllog(tool="pult_task", client="pult", detail=detail, ok=False)
+                return deny(str(e), 400)
+            except Exception:  # noqa: BLE001
+                T.calllog(tool="pult_task", client="pult", detail=detail, ok=False)
+                return deny("Сбой на сервере — обновите страницу и проверьте дела.", 500)
+            T.calllog(tool="pult_task", client="pult", detail=f"{detail} ok {res['done']} fail {res['failed']}", ok=True)
+            return JSONResponse(res, headers={"Cache-Control": "no-store"})
         detail = f"{op} {rid[:12]} {','.join(sorted(fields))}"
         try:
             res = await asyncio.to_thread(T.task_web, op, rid, fields, expect)

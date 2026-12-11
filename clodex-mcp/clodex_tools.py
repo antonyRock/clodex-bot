@@ -977,8 +977,30 @@ def _check_expect(cur, expect):
             raise Conflict("Дело уже поменяли в другом месте (бот или Mac) — правку не записал, чтобы не затереть. Обновите страницу.")
 
 
+def _move_to_project(lines, b, project, projects):
+    """Блок дела (b) — в группу «## <проект> — …» того же файла. Нет группы — новая в конце файла."""
+    block = lines[b[0]:b[1]]
+    rest = lines[:b[0]] + lines[b[1]:]
+    if 0 < b[0] < len(rest) and not rest[b[0] - 1].strip() and not rest[b[0]].strip():
+        del rest[b[0]]                                      # не оставлять двойную пустую строку
+    head = f"## {project} — " if project != "—" else "## Без проекта"
+    hi = next((i for i, l in enumerate(rest) if l.startswith(head) or (project == "—" and l.strip() == head)), None)
+    if hi is None:
+        new_head = head if project == "—" else f"## {project} — {projects[project][0]}"
+        while rest and not rest[-1].strip():
+            rest.pop()
+        return rest + ["", new_head, ""] + block + [""]
+    j = hi + 1                                              # конец группы: до следующего «## »
+    while j < len(rest) and not rest[j].startswith("## "):
+        j += 1
+    while j > hi + 1 and not rest[j - 1].strip():
+        j -= 1
+    rest[j:j] = block
+    return rest
+
+
 def task_web(op, rid, fields=None, expect=None):
-    """Одна правка с пульта. op: close | cancel | edit (fields: title, due, status). Возвращает свежие поля дела."""
+    """Одна правка с пульта. op: close | cancel | edit (fields: title, due, status, project). Возвращает свежие поля дела."""
     fields = fields or {}
     if op not in ("close", "cancel", "edit"):
         raise GuardError("Неизвестное действие.")
@@ -1002,12 +1024,50 @@ def task_web(op, rid, fields=None, expect=None):
             if fields["status"] not in WEB_STATUS:
                 raise GuardError("Статус — не начато, в работе, ждём, блокер или пауза.")
             new["status"] = fields["status"]
+        projects = None
+        if "project" in fields:
+            p = (fields["project"] or "").strip() or "—"
+            if p != cur["project"]:
+                projects = _projects()
+                if p != "—" and p not in projects:
+                    raise GuardError(f"Проекта «{p}» нет в реестре проектов.")
+                here = next((sp for sp, fn in TASK_FILES.items() if os.path.basename(real) == fn), "")
+                if p != "—" and PROJECT_SPHERE.get(projects[p][1], here) != here:
+                    raise GuardError("Этот проект из другой сферы (личное, работа, система) — перенесите дело через бота.")
+            new["project"] = p
         if new == cur:
             return {"ok": True, "rid": rid, "op": op, "task": new, "same": True}
         lines[b[0]] = f"- [{WEB_STATUS[new['status']]}] {rid.strip().upper()} · {new['due']} · {new['project']} · {new['title']} · {new['who']}"
+        if new["project"] != cur["project"]:
+            lines = _move_to_project(lines, b, new["project"], projects or _projects())
         _save_many([(real, text, "\n".join(lines))], run=noop)
     rebuild_later()
     return {"ok": True, "rid": rid, "op": op, "task": new}
+
+
+WEB_BATCH_MAX = 200
+
+
+def task_web_batch(items):
+    """Пакет правок с пульта (2026-12-11, «отметил много — Применить»): по одной, под одной блокировкой.
+    Ошибка одной правки не останавливает остальные. Пульты пересобираются один раз после пакета."""
+    if not isinstance(items, list) or not items:
+        raise GuardError("Пакет пустой.")
+    if len(items) > WEB_BATCH_MAX:
+        raise GuardError(f"За раз — не больше {WEB_BATCH_MAX} правок.")
+    res = []
+    with _task_lock:
+        for it in items:
+            rid = str((it or {}).get("rid", ""))[:12]
+            try:
+                r = task_web(str(it.get("op", "")), rid, it.get("fields") or {}, it.get("expect") or {})
+                res.append({**r, "rid": rid, "ok": True})
+            except Conflict as e:
+                res.append({"rid": rid, "ok": False, "code": 409, "error": str(e)})
+            except GuardError as e:
+                res.append({"rid": rid, "ok": False, "code": 400, "error": str(e)})
+    ok = sum(1 for r in res if r["ok"])
+    return {"ok": True, "results": res, "done": ok, "failed": len(res) - ok}
 
 
 # ── Агент для голосовой колонки: вопрос → Claude Code в папке базы (по подписке) → короткий ответ для озвучки ─────────
