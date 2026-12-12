@@ -11,6 +11,7 @@
 """
 import glob, hashlib, json, os, re, subprocess, sys
 from datetime import date, datetime
+from urllib.parse import urlsplit
 
 STATE_DIR = os.environ.get("PATROL_STATE", "/root/.local/state/patrol")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
@@ -19,6 +20,7 @@ MANIFEST = "/root/.config/agent-deploy.json"          # что выложил de
 DOMAIN = os.environ.get("PATROL_DOMAIN", "__DOMAIN__")
 XRAY_LOG = "/var/log/xray/access.log"
 TOTP = "/root/brain-auth/totp.json"                # файл второго фактора входа на сайт
+CLOSED_PATHS = ("/code/", "/me/", "/work/")        # разделы сайта, которые без входа открываться не должны
 REMIND_DAYS = 7          # как часто напоминать об открытой находке
 UPDATE_GRACE_DAYS = 7   # сколько дней обновления безопасности могут ждать до тревоги
 
@@ -176,8 +178,21 @@ def xray_domains():
     return seen
 
 
-def web_code():
-    return run(["curl", "-s", "-o", "/dev/null", "-m", "15", "-w", "%{http_code}", f"https://{DOMAIN}/"], timeout=25).strip()
+def web_check():
+    """Закрытые разделы сайта без входа: {раздел: что не так}. Корень не проверяем — там сама страница входа (код 200)."""
+    bad = {}
+    for p in CLOSED_PATHS:
+        out = run(["curl", "-s", "-o", "/dev/null", "-m", "15", "-w", "%{http_code} %{redirect_url}", f"https://{DOMAIN}{p}"], timeout=25)
+        code, _, to = out.strip().partition(" ")
+        if code in ("401", "403", "404") or (code in ("301", "302", "303", "307") and urlsplit(to).path == "/login"):
+            continue   # 404 — раздела нет, показывать нечего
+        if code.startswith("2"):
+            bad[p] = f"раздел сайта {p} открывается без входа (код {code})"
+        elif code.startswith("3"):
+            bad[p] = f"раздел сайта {p} без входа ведёт не на страницу входа (код {code})"
+        else:
+            bad[p] = f"раздел сайта {p} не отвечает как надо (код {code or 'нет'}), закрыт ли он — не проверить"
+    return bad
 
 
 # ---------- состояние ----------
@@ -278,9 +293,8 @@ def collect(mode_hours):
     if base.get("totp", True) and not os.path.exists(TOTP):   # тревога, только если фактор был включён и пропал
         f["totp-off"] = "второй фактор на входе в VS Code выключен (пропал totp.json)"
 
-    code = web_code()
-    if code not in ("301", "302", "303", "307", "401", "403"):
-        f["web-open"] = f"главная страница сайта отвечает кодом {code} (ожидается переход на вход)"
+    for p, txt in web_check().items():
+        f[f"web-open:{p}"] = txt
 
     sec = updates()
     since = st.get("since", {})
