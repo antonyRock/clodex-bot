@@ -1425,6 +1425,15 @@ def unknown_prompt(msg, caption):
             + body + (f"\nПодпись: {caption}" if caption else ""))
 
 
+def seen(msg):
+    """Реакция 👀 на сообщение владельца: бот взял его в работу (Bot API setMessageReaction). Ошибка — не повод не отвечать."""
+    try:
+        _api("setMessageReaction", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
+                                    "reaction": json.dumps([{"type": "emoji", "emoji": "👀"}])}, timeout=10)
+    except Exception as e:
+        log("reaction error", repr(e)[:200])
+
+
 def handle(msg):
     chat = msg["chat"]["id"]
     uid = msg.get("from", {}).get("id")
@@ -1484,9 +1493,10 @@ def handle(msg):
         return send(chat, "Отменил, письмо не отправлено.")
     if text:
         body, target = with_reply(chat, msg, text)
-        return jobs.put((chat, with_tgtasks(msg, with_meet(msg, with_nudge(msg, with_brief(msg, body)))), target))
+        return seen(msg) or jobs.put((chat, with_tgtasks(msg, with_meet(msg, with_nudge(msg, with_brief(msg, body)))), target))
     voice = msg.get("voice") or msg.get("audio") or msg.get("video_note")
     if voice:
+        seen(msg)   # сразу, до распознавания: оно занимает время
         try:
             path = download(voice["file_id"], VOICE_DIR, f"{datetime.now():%Y%m%d_%H%M%S}.ogg")
             said = transcribe(path)
@@ -1513,7 +1523,7 @@ def handle(msg):
     if not fid:
         # Стикер, геоточка, контакт, опрос, пересланное «расширенное» сообщение и всё новое —
         # не отказываем, а отдаём агенту содержимое как данные.
-        return jobs.put((chat, unknown_prompt(msg, caption)))
+        return seen(msg) or jobs.put((chat, unknown_prompt(msg, caption)))
     try:
         path = download(fid, INBOX, name)
     except Exception as e:
@@ -1525,8 +1535,9 @@ def handle(msg):
         with lock:
             g = groups.setdefault(mg, {"chat": chat, "files": [], "caption": "", "t": 0, "thread": topics.cur()})
             g["files"].append(path); g["caption"] = g["caption"] or caption; g["t"] = time.time()
-        return
+        return seen(msg)
     body, target = with_reply(chat, msg, files_prompt([path], caption))
+    seen(msg)
     jobs.put((chat, body, target))
 
 
