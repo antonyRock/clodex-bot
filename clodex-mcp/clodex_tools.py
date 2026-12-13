@@ -395,10 +395,13 @@ def post_write(*reals, run=None):
 
 
 def backup(real):
+    """Копия файла перед правкой в mcp-backup. Возвращает путь копии или None."""
     if os.path.isfile(real) and os.path.getsize(real) < 20_000_000:
         dst = os.path.join(A.BACKUP, time.strftime("%Y-%m-%d_%H%M%S"), A.rel(real))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(real, dst)
+        return dst
+    return None
 
 
 def atomic_write(real, text):
@@ -411,20 +414,91 @@ def atomic_write(real, text):
     os.replace(tmp, real)
 
 
-def rules_notice(real, old_text, new_text, who="приложение"):
-    """Правка правил проекта (CLAUDE.md) не через Mac → сообщение владельцу: что за файл и что изменилось.
+RULES_UNDO = os.path.join(A.BACKUP, "rules_undo.json")   # кнопка «Откатить» в боте: номер → файл и его копия (бот, rules_undo_button)
+WHO = {"приложение": "приложение Claude или ChatGPT (Clodex)", "колонка": "колонка (голос)"}
+
+
+def _rules_title(real):
+    """«03_Проекты/12_CS2/CLAUDE.md» → «CS2»; корневой файл → «общие»."""
+    parts = A.rel(real).split("/")[:-1]
+    return re.sub(r"^\d+_", "", parts[-1]) if parts else "общие"
+
+
+def _plain(line, size=160):
+    """Строка правил без разметки Markdown, короче size знаков по границе слова."""
+    t = re.sub(r"^\s*(?:[-*+]|\d+\.|#{1,6})\s+", "", line)
+    t = re.sub(r"\*\*|__|`", "", t).strip()
+    if len(t) > size:
+        t = t[:size].rsplit(" ", 1)[0] + "…"
+    return t
+
+
+def _undo_id(real, copy):
+    """Запомнить копию для кнопки «Откатить»; хранится 30 последних."""
+    if not copy:
+        return None
+    try:
+        d = json.load(open(RULES_UNDO, encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        d = {}
+    uid = uuid.uuid4().hex[:8]
+    d[uid] = {"real": real, "backup": copy, "t": time.time()}
+    d = dict(list(d.items())[-30:])
+    os.makedirs(os.path.dirname(RULES_UNDO), exist_ok=True)
+    atomic_write(RULES_UNDO, json.dumps(d, ensure_ascii=False))
+    return uid
+
+
+def rules_text(real, old_text, new_text, who="приложение"):
+    """→ (текст HTML, громко ли). Дописали — тихо; убрали или поменяли — громко. До 5 пунктов, без путей и diff."""
+    import difflib
+    import html as H
+    old_l, new_l = (old_text or "").splitlines(), (new_text or "").splitlines()
+    added, changed, removed = [], [], []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_l, new_l, autojunk=False).get_opcodes():
+        new_part = [x for x in (_plain(l) for l in new_l[j1:j2]) if x]
+        old_part = [x for x in (_plain(l) for l in old_l[i1:i2]) if x]
+        if op == "insert":
+            added += new_part
+        elif op == "delete":
+            removed += old_part
+        elif op == "replace":
+            changed += new_part or []
+            if not new_part:
+                removed += old_part
+    loud = bool(changed or removed)
+    kind = "убраны" if removed and not (added or changed) else "изменены" if loud else "дописаны"
+    points = ["✏️ " + x for x in changed] + ["➕ " + x for x in added] + ["➖ " + x for x in removed]
+    more = len(points) - 5
+    body = "\n\n".join(H.escape(p) for p in points[:5]) or "Видимых изменений нет (пробелы, переносы)."
+    if more > 0:
+        body += f"\n\n…и ещё {more}"
+    head = f"📝 <b>Правила «{H.escape(_rules_title(real))}»: {kind}</b>"
+    tail = f"Откуда: {WHO.get(who, who)}. Не вы просили — нажмите «Откатить»."
+    return f"{head}\n\n{body}\n\n<i>{H.escape(tail)}</i>", loud
+
+
+def rules_notice(real, old_text, new_text, who="приложение", copy=None):
+    """Правка правил проекта (CLAUDE.md) не через Mac → сообщение владельцу: что поменялось, простым текстом, и кнопка «Откатить».
     Подложенная правка (чужой текст с сайта или из письма) видна сразу. Ошибка отправки правку не отменяет."""
     if os.path.basename(real) != A.RULES_NAME or old_text == new_text:
         return False
-    import difflib
-    diff = [l for l in difflib.unified_diff((old_text or "").splitlines(), (new_text or "").splitlines(), lineterm="", n=0)
-            if l[:1] in "+-" and not l.startswith(("+++", "---"))]
-    body = "\n".join(diff) or "(без видимых изменений)"
-    if len(body) > 3000:
-        body = body[:3000] + "\n…"
-    text = f"📝 Изменены правила проекта ({who}): {A.rel(real)}\n\n{body}\n\nНе вы просили — скажите агенту на Mac «откати правку правил»: копия в mcp-backup."
+    text, loud = rules_text(real, old_text, new_text, who)
+    fields = {"chat_id": TG_CHAT, "text": text[:4000], "parse_mode": "HTML"}
+    if not loud:
+        fields["disable_notification"] = "true"
     try:
-        tg_api("sendMessage", {"chat_id": TG_CHAT, "text": text[:4000]})
+        if not copy and old_text is not None:   # правка не через commit (колонка) — копию прежнего текста делаем здесь
+            copy = os.path.join(A.BACKUP, time.strftime("%Y-%m-%d_%H%M%S"), A.rel(real))
+            os.makedirs(os.path.dirname(copy), exist_ok=True)
+            atomic_write(copy, old_text)
+        uid = _undo_id(real, copy)
+    except Exception:  # noqa: BLE001
+        uid = None
+    if uid:
+        fields["reply_markup"] = json.dumps({"inline_keyboard": [[{"text": "↩️ Откатить", "callback_data": f"ru:{uid}"}]]}, ensure_ascii=False)
+    try:
+        tg_api("sendMessage", fields)
         return True
     except Exception as e:  # noqa: BLE001
         calllog(op="rules_notice_error", path=A.rel(real), error=str(e)[:200])
@@ -434,10 +508,10 @@ def rules_notice(real, old_text, new_text, who="приложение"):
 def commit(real, old_text, new_text, what, run=None):
     if len(new_text.encode("utf-8")) > A.MAX_WRITE:
         raise GuardError("Файл получится больше 1 МБ — так много через приложение не пишем.")
-    backup(real)
+    copy = backup(real)
     atomic_write(real, new_text)
     calllog(op="write", path=A.rel(real), before=sha(old_text) if old_text is not None else None, after=sha(new_text))
-    rules_notice(real, old_text, new_text)
+    rules_notice(real, old_text, new_text, copy=copy)
     return f"✅ {what}: {A.rel(real)}" + post_write(real, run=run)
 
 

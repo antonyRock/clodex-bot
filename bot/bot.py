@@ -1060,6 +1060,47 @@ def system_status(chat):
         log("status send error", e)
 
 
+RULES_UNDO = "/root/Claude_кэш/mcp-backup/rules_undo.json"   # пишет clodex-mcp (clodex_tools.rules_notice)
+
+
+def rules_undo_button(chat, msg, uid):
+    """Кнопка «↩️ Откатить» под уведомлением о правке правил проекта: вернуть CLAUDE.md из копии до правки.
+    Только файлы CLAUDE.md внутри Claude_AI и копии из mcp-backup; текущий текст перед откатом тоже сохраняется."""
+    import shutil
+    if not re.fullmatch(r"[0-9a-f]{8}", uid):
+        return
+    try:
+        d = json.load(open(RULES_UNDO, encoding="utf-8"))
+        rec = d[uid]
+    except Exception:
+        return send(chat, "Не нашёл эту правку: откатить уже нельзя (хранятся 30 последних).")
+    real, copy = os.path.realpath(rec["real"]), os.path.realpath(rec["backup"])
+    base = os.path.dirname(RULES_UNDO)
+    if (not real.startswith(WORKDIR + "/") or os.path.basename(real) != "CLAUDE.md"
+            or not copy.startswith(base + "/") or not os.path.isfile(copy)):
+        return send(chat, "Откат не выполнен: файл вне папки Claude_AI или копии нет.")
+    try:
+        if os.path.isfile(real):
+            keep = os.path.join(base, datetime.now().strftime("%Y-%m-%d_%H%M%S") + "_до_отката", os.path.relpath(real, WORKDIR))
+            os.makedirs(os.path.dirname(keep), exist_ok=True)
+            shutil.copy2(real, keep)
+        shutil.copy2(copy, real)
+    except Exception as e:
+        log("rules undo error", repr(e))
+        return send(chat, f"Не смог откатить: {e}")
+    d.pop(uid, None)
+    tmp = RULES_UNDO + ".tmp"
+    open(tmp, "w", encoding="utf-8").write(json.dumps(d, ensure_ascii=False))
+    os.replace(tmp, RULES_UNDO)
+    try:
+        api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id")}, timeout=10)
+    except Exception:
+        pass
+    title = os.path.basename(os.path.dirname(real)) if os.path.dirname(real) != WORKDIR else "общие"
+    chatlog("я", f"откатил правку правил {os.path.relpath(real, WORKDIR)}")
+    send(chat, f"↩️ Откатил правила «{re.sub(r'^[0-9]+_', '', title)}» к тексту до правки.")
+
+
 def topic_link(thread):
     return f"https://t.me/{'__BOT_USERNAME__'.lstrip('@')}/{thread}"
 
@@ -1239,6 +1280,8 @@ def handle_callback(cb):
     data = str(cb.get("data", ""))
     if data.startswith("tp:") and chat:
         return topic_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    if data.startswith("ru:") and chat:
+        return rules_undo_button(chat, cb.get("message") or {}, data[3:])
     if data == "new" and chat:
         new_dialog(chat)
     elif data.startswith("md:") and chat:

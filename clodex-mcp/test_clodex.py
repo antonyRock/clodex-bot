@@ -364,8 +364,34 @@ class TestRulesNotice(Base):
         finally:
             T.tg_api = orig
         self.assertEqual(len(sent), 1)
-        self.assertIn("03_Проекты/04_Агент/CLAUDE.md", sent[0])
-        self.assertIn("+новый факт", sent[0])
+        self.assertIn("Правила «Агент»:", sent[0])
+        self.assertIn("новый факт", sent[0])
+        self.assertNotIn("03_Проекты", sent[0])          # без путей
+
+    def test_rules_text_changed_is_loud(self):
+        text, loud = T.rules_text(os.path.join(WORK, "CLAUDE.md"), "- **старое** правило\nобщее", "- новое правило\nобщее")
+        self.assertTrue(loud)
+        self.assertIn("Правила «общие»: изменены", text)
+        self.assertIn("✏️ новое правило", text)
+        self.assertNotIn("старое правило", text)          # правка строки — только новая версия
+        text2, loud2 = T.rules_text(os.path.join(WORK, "CLAUDE.md"), "а\nб", "а\nб\nв")
+        self.assertFalse(loud2)
+        self.assertIn("дописаны", text2)
+        self.assertIn("➕ в", text2)
+        self.assertNotIn("**", text)
+
+    def test_undo_button(self):
+        sent = []
+        orig = T.tg_api
+        T.tg_api = lambda m, f, files=None: sent.append(f)
+        try:
+            T.edit("03_Проекты/04_Агент/CLAUDE.md", "правила проекта", "правила проекта\nещё факт", run=self.run_)
+        finally:
+            T.tg_api = orig
+        uid = json.loads(sent[0]["reply_markup"])["inline_keyboard"][0][0]["callback_data"][3:]
+        rec = json.load(open(T.RULES_UNDO, encoding="utf-8"))[uid]
+        self.assertNotIn("ещё факт", open(rec["backup"], encoding="utf-8").read())
+        self.assertIn("reply_markup", sent[0])
 
     def test_notice_failure_keeps_edit(self):
         orig = T.tg_api
