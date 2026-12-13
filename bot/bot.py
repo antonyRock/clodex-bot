@@ -7,6 +7,7 @@ import docs  # PDF-копии офисных файлов и подписани�
 import reminders  # напоминания на точное время (reminders.py рядом)
 import pults  # пересборка пультов, если агент поменял задачи (pults.py рядом)
 import shots  # снимки пультов для ответа в Telegram (shots.py и page_shot.py рядом)
+import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 
 TOKEN = os.environ["TG_TOKEN"]
 ALLOWED = {int(x) for x in os.environ.get("TG_ALLOWED", "").split(",") if x.strip()}
@@ -120,7 +121,7 @@ SYSTEM = (
     "Проверку задач и сборку пультов бот в любом случае запускает сам после твоего ответа, если ты менял файлы задач, реестр проектов "
     "или финансы (оплаты, подписки, календарь платежей); можешь запустить и сам, если нужен результат внутри ответа. "
     "Не откладывай из-за них задачу и не пиши, что пульт обновить нельзя. "
-    + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() +
+    + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() + topics.SYSTEM_NOTE +
     "Почта пользователя __GMAIL__: важные письма за последние дни лежат в "
     "__ПАПКА_АГЕНТА__/07_Важные письма/ГГГГ-ММ.md (отправитель, тема, суть, Message-ID, начало текста). "
     "Отправка писем из бота РАБОТАЕТ (Gmail SMTP, проверено __ДАТА_ПОПОЛНЕНИЯ__). Не говори, что инструмента для почты нет, "
@@ -142,7 +143,13 @@ SYSTEM_CODEX = SYSTEM.replace(
 
 os.makedirs(VOICE_DIR, exist_ok=True)
 lock = threading.Lock()
-jobs = queue.Queue()
+class _Jobs(queue.Queue):
+    """Задача агенту запоминает тему, из которой пришла: ответ уйдёт туда же, сессия — своя у темы."""
+    def put(self, item, *a, **kw):
+        super().put((topics.cur(), item), *a, **kw)
+
+
+jobs = _Jobs()
 groups = {}  # media_group_id -> {"chat":..., "files":[...], "caption":..., "t":...}
 _whisper = None
 
@@ -156,6 +163,20 @@ def log(*a):
 
 
 def api(method, data=None, files=None, timeout=70):
+    auto = method in topics.SEND_METHODS and topics.cur() and data is not None and "chat_id" in data and "message_thread_id" not in data
+    if auto:   # сообщение из темы — ответ в ту же тему
+        data = {**data, "message_thread_id": topics.cur()}
+    try:
+        return _api(method, data, files, timeout)
+    except urllib.error.HTTPError as e:
+        if auto and e.code == 400:   # тему удалили, пока агент думал, — в основной чат
+            log("topic send failed, to main chat", method, topics.cur())
+            data = {k: v for k, v in data.items() if k != "message_thread_id"}
+            return _api(method, data, files, timeout)
+        raise
+
+
+def _api(method, data=None, files=None, timeout=70):
     if files:
         boundary = uuid.uuid4().hex
         body = b""
@@ -375,6 +396,8 @@ CHATLOG_DIR = os.path.join(WORKDIR, "03_Проекты", "04_Облачный а
 
 def chatlog(who, text):
     """Журнал чата обычным файлом: панель VS Code диалоги бота не показывает."""
+    if topics.cur():
+        who = f"{who} [тема «{topics.name(topics.cur())}»]"
     try:
         os.makedirs(CHATLOG_DIR, exist_ok=True)
         path = os.path.join(CHATLOG_DIR, f"{datetime.now():%Y-%m}.md")
@@ -388,12 +411,12 @@ def chatlog(who, text):
 
 
 def engine_of(chat):
-    return load_state().get(f"engine_{chat}", "claude")
+    return load_state().get(f"engine_{topics.key(chat)}", "claude")
 
 
 def sid_key(chat, engine):
     # Ключ Claude оставлен прежним, чтобы не потерять текущий диалог.
-    return str(chat) if engine == "claude" else f"codex_{chat}"
+    return topics.key(chat) if engine == "claude" else f"codex_{topics.key(chat)}"
 
 
 def agent_env():
@@ -405,7 +428,7 @@ def agent_env():
 
 def run_agent(chat, prompt, target=None):
     if target:  # переключаемся в начале задачи, а не при приёме — иначе предыдущая задача перезапишет диалог
-        st = load_state(); st[f"engine_{chat}"] = target[0]; st[sid_key(chat, target[0])] = target[1]; save_state(st)
+        st = load_state(); st[f"engine_{topics.key(chat)}"] = target[0]; st[sid_key(chat, target[0])] = target[1]; save_state(st)
     chatlog("я", prompt)
     notes = mac_notes_pop(chat)
     if notes:   # ответы Mac-помощника, пришедшие после прошлого сообщения: агент их ещё не видел
@@ -413,7 +436,8 @@ def run_agent(chat, prompt, target=None):
     engine = engine_of(chat)
     before = pults.snapshot()
     stop = threading.Event()
-    threading.Thread(target=typing, args=(chat, stop), daemon=True).start()
+    th = topics.cur()
+    threading.Thread(target=lambda: (topics.set_cur(th), typing(chat, stop)), daemon=True).start()
     try:
         stamped = f"{reminders.stamp()}\n{prompt}"  # агенту нужно точное время для напоминаний
         text = run_codex(chat, stamped) if engine == "codex" else run_claude(chat, stamped)
@@ -437,7 +461,7 @@ def run_codex(chat, prompt, retry=True):
     st = load_state()
     key = sid_key(chat, "codex")
     tid = st.get(key)
-    out_file = f"{BASE}/codex_last_{chat}.txt"
+    out_file = f"{BASE}/codex_last_{topics.key(chat)}.txt"
     common = ["--json", "--skip-git-repo-check", "-o", out_file,
               "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"']
     if tid:
@@ -476,7 +500,7 @@ def run_codex(chat, prompt, retry=True):
 
 def run_claude(chat, prompt):
     st = load_state()
-    sid = st.get(str(chat))
+    sid = st.get(topics.key(chat))
     env = agent_env()
     env["MAC_CHAT"] = str(chat)   # mac_cmd.py: в какой чат вернуть ответ Mac
     cmd = [CLAUDE, "-p", prompt, "--output-format", "stream-json", "--verbose", "--append-system-prompt", SYSTEM,
@@ -521,12 +545,12 @@ def run_claude(chat, prompt):
     except Exception:
         log("claude bad output", p.returncode, p.stdout[-500:], p.stderr[-500:])
         if sid and "No conversation found" in (p.stdout + p.stderr):
-            st.pop(str(chat), None); save_state(st)
+            st.pop(topics.key(chat), None); save_state(st)
             return run_claude(chat, prompt)
         send(chat, "Ошибка Claude: " + (p.stderr.strip() or p.stdout.strip())[-1500:])
         return None
     if out.get("session_id"):
-        st[str(chat)] = out["session_id"]
+        st[topics.key(chat)] = out["session_id"]
         save_state(st)
     text = out.get("result") or ""
     if out.get("is_error"):
@@ -633,11 +657,13 @@ HELP = ("📋 Команды\n"
         "/codex — отвечает Codex (свой лимит, подписка ChatGPT)\n"
         "/model — выбрать модель Claude: Opus 5.5 или Opus 5.5 High; выбор запоминается для всех чатов\n"
         "/status (или слово «статус») — статус системы: службы, разборы, лимиты\n"
-        "/reminders (или слово «напоминания») — список напоминаний, отменить кнопкой\n\n"
+        "/reminders (или слово «напоминания») — список напоминаний, отменить кнопкой\n"
+        "/topics — список тем; /topics on | off — включить или выключить темы\n\n"
         "Без команд:\n"
         "• текст, голосовые, фото и файлы — просто присылайте;\n"
         "• «Ответить» (свайп) на ответ агента — продолжить тот диалог, где он написан;\n"
         "• «напомни завтра в 9 позвонить в банк» — бот пришлёт напоминание в этот чат;\n"
+        "• «создай тему ремонт» — отдельная тема со своей сессией агента;\n"
         "• «да» / «нет» — отправить или отменить черновик письма.")
 COMMANDS = [("help", "список команд"), ("new", "новый чат"), ("limits", "лимиты подписки Claude"),
             ("claude", "отвечает Claude"), ("codex", "отвечает Codex"), ("model", "модель Claude"), ("status", "статус системы"),
@@ -672,6 +698,8 @@ def deliver(chat, text, engine):
     text = re.sub(r"^REMIND_CANCEL[ \t]*\n.*?\nEND_REMIND_CANCEL[ \t]*$\n?", "", text, flags=re.S | re.M)
     text = re.sub(r"^REMIND[ \t]*\n.*?\nEND_REMIND[ \t]*$\n?", "", text, flags=re.S | re.M).strip()
     text, shot_blocks = shots.extract(text)
+    new_topics = topics.TOPIC_LINE.findall(text)
+    text = topics.TOPIC_LINE.sub("", text).strip()
     sign_blocks = re.findall(r"SIGN_DOC\s*\n(.*?)\nEND_SIGN", text, flags=re.S)
     text = re.sub(r"SIGN_DOC\s*\n.*?\nEND_SIGN", "", text, flags=re.S).strip()
     chatlog(f"агент ({NAMES[engine]})", text + "".join(f"\n(файл: {p})" for p in paths))
@@ -683,7 +711,7 @@ def deliver(chat, text, engine):
         if not re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+", draft["to"]):
             send(chat, f"Черновик не годится: непонятный адрес получателя «{draft['to']}».")
         else:
-            st = load_state(); st[f"draft_{chat}"] = draft; save_state(st)
+            st = load_state(); st[f"draft_{topics.key(chat)}"] = draft; save_state(st)
             send(chat, f"📧 Черновик письма\nКому: {draft['to']}\nТема: {draft['subject']}\n\n{draft['body']}\n\n"
                        "Отправить? Ответьте «да». «нет» — отменить. Или напишите, что исправить.")
             chatlog("агент", f"черновик письма для {draft['to']}: {draft['subject']}")
@@ -692,6 +720,9 @@ def deliver(chat, text, engine):
             send_file(chat, path)
         else:
             send(chat, f"Файл не найден: {path}")
+    for t in new_topics[:2]:
+        if not topics.cur():   # из темы новые темы не заводим
+            open_topic(chat, t, by="агент")
     for kind, fields in shot_blocks:   # снимки страниц и черновиков пультов (shots.py)
         try:
             shots.process(kind, fields, lambda png, cap: send_photo(chat, png, cap), lambda msg: send(chat, msg))
@@ -843,11 +874,11 @@ def send_email(chat, d):
         except Exception as e2:
             log("imap draft error", repr(e2))
             return send(chat, f"Не удалось ни отправить письмо, ни сохранить черновик: {e2}")
-        st = load_state(); st.pop(f"draft_{chat}", None); save_state(st)
+        st = load_state(); st.pop(f"draft_{topics.key(chat)}", None); save_state(st)
         chatlog("бот", f"положил в Черновики Gmail письмо для {d['to']}: «{d['subject']}»")
         return send(chat, f"📝 Письмо для {d['to']} лежит в «Черновиках» Gmail — откройте Gmail и нажмите «Отправить».\n"
                           "(Сервер пока не может отправлять почту сам: хостер закрыл почтовые порты.)")
-    st = load_state(); st.pop(f"draft_{chat}", None); save_state(st)
+    st = load_state(); st.pop(f"draft_{topics.key(chat)}", None); save_state(st)
     log("email sent to", d["to"])
     chatlog("бот", f"отправил письмо для {d['to']}: «{d['subject']}»")
     send(chat, f"✅ Отправлено: {d['to']}. Копия — в «Отправленных» Gmail.")
@@ -857,7 +888,10 @@ def send_email(chat, d):
 
 def worker():
     while True:
-        chat, prompt, *target = jobs.get()
+        thread, (chat, prompt, *target) = jobs.get()
+        topics.set_cur(thread)
+        if thread:
+            prompt = topics.prompt_prefix(thread) + prompt
         try:
             run_agent(chat, prompt, target[0] if target else None)
         except Exception as e:
@@ -991,7 +1025,9 @@ def flush_groups():
             ready = [k for k, g in groups.items() if now - g["t"] > 3]
             for k in ready:
                 g = groups.pop(k)
+                topics.set_cur(g.get("thread"))
                 jobs.put((g["chat"], files_prompt(g["files"], g["caption"])))
+                topics.set_cur(None)
 
 
 def new_dialog(chat):
@@ -1022,6 +1058,100 @@ def system_status(chat):
         return [api("sendMessage", data)["result"]["message_id"]]
     except Exception as e:
         log("status send error", e)
+
+
+def topic_link(thread):
+    return f"https://t.me/{'__BOT_USERNAME__'.lstrip('@')}/{thread}"
+
+
+def open_topic(chat, title, by="владелец"):
+    """Завести тему (или найти такую же) и прислать на неё ссылку в текущий чат."""
+    title = re.sub(r"\s+", " ", title).strip(" .«»\"")[:60]
+    if not title:
+        return send(chat, "Не понял название темы.")
+    known = topics.find(chat, title)
+    if known:
+        return send(chat, f"📌 Тема «{title}» уже есть: {topic_link(known)}")
+    try:
+        r = _api("createForumTopic", {"chat_id": chat, "name": title})["result"]
+    except Exception as e:
+        log("createForumTopic error", repr(e))
+        return send(chat, "Не смог создать тему: режим тем выключен. Включить — /topics on.")
+    tid = r["message_thread_id"]
+    topics.touch(chat, tid, title, by)
+    try:
+        _api("sendMessage", {"chat_id": chat, "message_thread_id": tid,
+                             "text": f"📌 Тема «{title}». Пишите о ней сюда — у темы своя сессия агента, другие разговоры он здесь не путает."})
+    except Exception as e:
+        log("topic hello error", repr(e))
+    chatlog("бот", f"создал тему «{title}» ({by})")
+    send(chat, f"📌 Создал тему «{title}»: {topic_link(tid)}")
+
+
+def topics_command(chat, arg):
+    """/topics on | off — включить или выключить темы в личном чате; без аргумента — список тем."""
+    if arg in ("on", "off"):
+        on = "true" if arg == "on" else "false"
+        try:
+            _api("setMySettings", {"has_topics_enabled": on, "allows_users_to_create_topics": on})
+            me = _api("getMe")["result"]
+        except Exception as e:
+            log("setMySettings error", repr(e))
+            return send(chat, f"Не получилось переключить темы: {e}")
+        chatlog("я", f"/topics {arg}")
+        state = "включены" if me.get("has_topics_enabled") else "выключены"
+        return send(chat, f"Темы {state}." + (" Новая тема — «создай тему <название>» или сами в Telegram; агент тоже заводит темы под новые проекты и поездки."
+                                             if me.get("has_topics_enabled") else " Всё снова в одном чате."))
+    rows = [(k, v) for k, v in topics.load().items() if v.get("chat") == chat and not v.get("removed")]
+    if not rows:
+        return send(chat, "Тем пока нет. Новая тема — «создай тему <название>». Включить или выключить темы — /topics on | off.")
+    return send(chat, "📌 Темы\n" + "\n".join(f"• {v.get('name')} — {topic_link(k)}" for k, v in rows))
+
+
+def topic_button(chat, msg, parts):
+    """Кнопки «🗑 Убрать» / «Оставить» под вопросом о теме без сообщений."""
+    if len(parts) != 2 or not parts[1].isdigit():
+        return
+    action, tid = parts[0], int(parts[1])
+    title = topics.name(tid)
+    try:
+        api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id")}, timeout=10)
+    except Exception:
+        pass
+    if action == "keep":
+        topics.touch(chat, tid)
+        chatlog("я", f"тему «{title}» оставить")
+        return send(chat, f"Оставил тему «{title}». Спрошу снова, если в ней опять {topics.IDLE_DAYS} дней будет тихо.")
+    if action == "del":
+        topics.set_cur(None)
+        try:
+            _api("deleteForumTopic", {"chat_id": chat, "message_thread_id": tid})
+        except Exception as e:
+            log("deleteForumTopic error", repr(e))
+            return send(chat, f"Не смог убрать тему «{title}»: {e}")
+        topics.mark(tid, removed=time.time())
+        st = load_state()
+        for k in [k for k in st if k.endswith(f"{chat}_t{tid}")]:
+            st.pop(k, None)
+        save_state(st)
+        chatlog("я", f"тему «{title}» убрать")
+        send(chat, f"🗑 Убрал тему «{title}». Переписка сохранилась в журнале чата.")
+
+
+def topic_loop():
+    """Раз в час: темы без сообщений 14 дней — спросить, убрать ли."""
+    while True:
+        try:
+            for chat, tid, title in topics.idle():
+                kb = {"inline_keyboard": [[{"text": "🗑 Убрать", "callback_data": f"tp:del:{tid}"},
+                                           {"text": "Оставить", "callback_data": f"tp:keep:{tid}"}]]}
+                topics.set_cur(tid)
+                send_markup(chat, f"В теме «{title}» {topics.IDLE_DAYS} дней тихо. Убрать её? Переписка останется в журнале чата.", kb)
+                topics.set_cur(None)
+                topics.mark(tid, asked=time.time())
+        except Exception as e:
+            log("topic loop error", repr(e))
+        time.sleep(3600)
 
 
 def private_owner(chat, uid):
@@ -1105,7 +1235,10 @@ def handle_callback(cb):
     except Exception as e:
         log("answerCallbackQuery error", e)
     chat = (cb.get("message") or {}).get("chat", {}).get("id")
+    topics.set_cur(topics.thread_of(cb.get("message") or {}))
     data = str(cb.get("data", ""))
+    if data.startswith("tp:") and chat:
+        return topic_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data == "new" and chat:
         new_dialog(chat)
     elif data.startswith("md:") and chat:
@@ -1298,15 +1431,29 @@ def handle(msg):
     if not private_owner(msg.get("chat"), uid):
         log("ignored", msg.get("chat", {}).get("type"), uid, msg.get("from", {}).get("username"))
         return
+    thread = topics.thread_of(msg)
+    topics.set_cur(thread)
+    if topics.is_service(msg):   # тему создали или переименовали в самом Telegram — запомнить название, агенту не передавать
+        t = msg.get("forum_topic_created") or msg.get("forum_topic_edited") or {}
+        if thread and t.get("name"):
+            topics.touch(chat, thread, t["name"])
+        return
+    topics.touch(chat, thread)
     text = msg.get("text") or ""
     caption = msg.get("caption") or ""
+    if text.startswith("/topics"):
+        return topics_command(chat, text[7:].strip().lower())
+    m = topics.CREATE_RE.match(text) if len(text) <= 80 and "\n" not in text else None
+    if m:
+        chatlog("я", text)
+        return open_topic(chat, m.group(1))
     if text.startswith("/start") or text.startswith("/help"):
         return send(chat, HELP)
     if text.startswith("/limits"):
         return send(chat, limits_text())
     if text.startswith("/claude") or text.startswith("/codex"):
         engine = "codex" if text.startswith("/codex") else "claude"
-        st = load_state(); st[f"engine_{chat}"] = engine; save_state(st)
+        st = load_state(); st[f"engine_{topics.key(chat)}"] = engine; save_state(st)
         cont = "продолжаю его прежний диалог" if st.get(sid_key(chat, engine)) else "диалог новый"
         return send(chat, f"Теперь отвечает {NAMES[engine]}, {cont}. "
                           "Другой агент этот разговор не видит: важное, что решили, лежит в файлах.")
@@ -1328,11 +1475,11 @@ def handle(msg):
             chatlog("я", f"правка поста на канал: {text}")
             threading.Thread(target=fpv_rewrite, args=(chat, post["id"], text), daemon=True).start()
             return send(chat, "Переписываю пост — новый вариант с кнопками пришлю через минуту-две.")
-    draft = load_state().get(f"draft_{chat}")
+    draft = load_state().get(f"draft_{topics.key(chat)}")
     if draft and text.strip().lower().strip(".!") in ("да", "отправить", "отправляй", "/send"):
         return send_email(chat, draft)
     if draft and text.strip().lower().strip(".!") in ("нет", "отмена", "не надо", "/cancel"):
-        st = load_state(); st.pop(f"draft_{chat}", None); save_state(st)
+        st = load_state(); st.pop(f"draft_{topics.key(chat)}", None); save_state(st)
         chatlog("я", "отменил отправку письма")
         return send(chat, "Отменил, письмо не отправлено.")
     if text:
@@ -1376,7 +1523,7 @@ def handle(msg):
     mg = msg.get("media_group_id")
     if mg:
         with lock:
-            g = groups.setdefault(mg, {"chat": chat, "files": [], "caption": "", "t": 0})
+            g = groups.setdefault(mg, {"chat": chat, "files": [], "caption": "", "t": 0, "thread": topics.cur()})
             g["files"].append(path); g["caption"] = g["caption"] or caption; g["t"] = time.time()
         return
     body, target = with_reply(chat, msg, files_prompt([path], caption))
@@ -1394,6 +1541,7 @@ def main():
     threading.Thread(target=flush_groups, daemon=True).start()
     threading.Thread(target=reminder_loop, daemon=True).start()
     threading.Thread(target=mac_loop, daemon=True).start()
+    threading.Thread(target=topic_loop, daemon=True).start()
     off_file = f"{BASE}/offset"
     try:
         offset = int(open(off_file).read())
