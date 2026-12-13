@@ -7,6 +7,7 @@ import docs  # PDF-копии офисных файлов и подписани�
 import reminders  # напоминания на точное время (reminders.py рядом)
 import pults  # пересборка пультов, если агент поменял задачи (pults.py рядом)
 import shots  # снимки пультов для ответа в Telegram (shots.py и page_shot.py рядом)
+import filelib  # команда «файлы»: последние файлы и поиск (filelib.py рядом)
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 
 TOKEN = os.environ["TG_TOKEN"]
@@ -303,6 +304,7 @@ def send_file(chat, path):
         if os.path.getsize(path) > 50 * 1024 * 1024:
             return send(chat, f"Файл больше 50 МБ, не могу отправить: {path}")
         api("sendDocument", {"chat_id": chat}, {"document": path}, timeout=300)
+        filelib.note(path, "отправил")
     except Exception as e:
         log("sendDocument error", path, e)
         send(chat, f"Не удалось отправить файл {os.path.basename(path)}: {e}")
@@ -375,6 +377,8 @@ def download(file_id, dest_dir, name=None):
         dest = f"{stem} ({n}){ext}"
         n += 1
     urllib.request.urlretrieve(f"{FILE_API}/{urllib.parse.quote(src)}", dest)
+    if dest_dir == INBOX:
+        filelib.note(dest, "прислал")
     return dest
 
 
@@ -658,7 +662,8 @@ HELP = ("📋 Команды\n"
         "/model — выбрать модель Claude: Opus 5.5 или Opus 5.5 High; выбор запоминается для всех чатов\n"
         "/status (или слово «статус») — статус системы: службы, разборы, лимиты\n"
         "/reminders (или слово «напоминания») — список напоминаний, отменить кнопкой\n"
-        "/topics — список тем; /topics on | off — включить или выключить темы\n\n"
+        "/topics — список тем; /topics on | off — включить или выключить темы\n"
+        "/files (или слово «файлы») — последние файлы кнопками; «найди файл <слово>» — поиск по названию\n\n"
         "Без команд:\n"
         "• текст, голосовые, фото и файлы — просто присылайте;\n"
         "• «Ответить» (свайп) на ответ агента — продолжить тот диалог, где он написан;\n"
@@ -1101,6 +1106,27 @@ def rules_undo_button(chat, msg, uid):
     send(chat, f"↩️ Откатил правила «{re.sub(r'^[0-9]+_', '', title)}» к тексту до правки.")
 
 
+def files_list(chat, word=None):
+    """«файлы» — последние присланные и отправленные; «найди файл <слово>» — поиск по названию. Кнопка присылает файл."""
+    chatlog("я", f"файлы {word or ''}".strip())
+    if word:
+        rows = [(p, "", 0) for p in filelib.search(WORKDIR, word)]
+        head = f"🔎 Файлы со словом «{word}»" if rows else f"Не нашёл файлов со словом «{word}» в названии. Попробуйте другое слово или спросите агента."
+    else:
+        rows = filelib.recent(WORKDIR)
+        head = "🗂 Последние файлы (📥 прислали вы, 📤 отправил бот)" if rows else "Журнал файлов пока пуст: он ведётся с этого дня. Поиск — «найди файл <слово>»."
+    kb = {"inline_keyboard": [[{"text": filelib.label(p, how, t), "callback_data": f"fl:{filelib.button_id(p)}"}] for p, how, t in rows]}
+    send_markup(chat, head + ("\nНажмите — пришлю файл. Поиск: «найди файл <слово>»." if rows else ""), kb if rows else None)
+
+
+def file_button(chat, k):
+    p = filelib.path_of(k) if re.fullmatch(r"[0-9a-f]{8}", k) else None
+    p = filelib.locate(p, WORKDIR) if p else None
+    if not p or not os.path.realpath(p).startswith(WORKDIR + "/"):
+        return send(chat, "Файл не нашёл: возможно, его удалили или переименовали. Поиск — «найди файл <слово>».")
+    send_file(chat, p)
+
+
 def topic_link(thread):
     return f"https://t.me/{'__BOT_USERNAME__'.lstrip('@')}/{thread}"
 
@@ -1280,6 +1306,8 @@ def handle_callback(cb):
     data = str(cb.get("data", ""))
     if data.startswith("tp:") and chat:
         return topic_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    if data.startswith("fl:") and chat:
+        return file_button(chat, data[3:])
     if data.startswith("ru:") and chat:
         return rules_undo_button(chat, cb.get("message") or {}, data[3:])
     if data == "new" and chat:
@@ -1495,6 +1523,11 @@ def handle(msg):
     caption = msg.get("caption") or ""
     if text.startswith("/topics"):
         return topics_command(chat, text[7:].strip().lower())
+    if text.strip().lower().strip(".!?") in filelib.WORDS or text.strip() == "/files":
+        return files_list(chat)
+    m = filelib.SEARCH_RE.match(text) if len(text) <= 80 and "\n" not in text else None
+    if m:
+        return files_list(chat, m.group(1))
     m = topics.CREATE_RE.match(text) if len(text) <= 80 and "\n" not in text else None
     if m:
         chatlog("я", text)
