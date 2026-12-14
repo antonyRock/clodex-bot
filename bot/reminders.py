@@ -28,7 +28,10 @@ NAG_MAX = 2       # столько частых повторов, дальше �
 NAG_HOUR = 60
 NAG_PRESS = 10    # Until: press — шаг без перехода на час и без ночной паузы
 NAG_DAYS = 2      # дольше стольких суток не повторяем
-QUIET = (23, 8)   # ночью повторы не шлём (первый показ — всегда вовремя)
+QUIET = (23, 8)   # ночью повторы не шлём (первый показ — всегда вовремя); ночь — по месту владельца, owner_tz()
+INFO = ("Слово дня",)   # просто сообщения, дела в них нет: после NAG_MAX повторов замолкают
+CITIES = {"москва": "Europe/Moscow", "шанхай": "Asia/Shanghai", "шэньчжэнь": "Asia/Shanghai", "пекин": "Asia/Shanghai",
+          "китай": "Asia/Shanghai", "гонконг": "Asia/Hong_Kong", "дубай": "Asia/Dubai", "стамбул": "Europe/Istanbul"}
 REPEATS = {"none", "daily", "weekdays", "weekly", "monthly"}
 REPEAT_RU = {"daily": "каждый день", "weekdays": "по будням", "weekly": "каждую неделю", "monthly": "каждый месяц"}
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
@@ -62,6 +65,26 @@ def save(items):
     tmp = FILE + ".tmp"
     json.dump(items, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     os.replace(tmp, FILE)
+
+
+def owner_tz():
+    """Где сейчас владелец: для ночной тишины. Время самих напоминаний всегда московское."""
+    try:
+        return ZoneInfo(open(FILE + ".tz", encoding="utf-8").read().strip())
+    except Exception:
+        return TZ
+
+
+def set_owner_tz(name):
+    """Город из CITIES или название пояса (Asia/Tokyo). Возвращает текст для владельца."""
+    key = CITIES.get(name.strip().lower(), name.strip())
+    try:
+        z = ZoneInfo(key)
+    except Exception:
+        return "Не знаю такого места. Напишите город (" + ", ".join(c.capitalize() for c in CITIES) + ") или пояс вида Asia/Tokyo."
+    with open(FILE + ".tz", "w", encoding="utf-8") as f:
+        f.write(key)
+    return f"🕐 Ночь теперь считаю по местному времени ({key}, сейчас {datetime.now(z):%H:%M}). Вернётесь — «часовой пояс Москва». Время самих напоминаний — по-прежнему московское."
 
 
 def human(dt):
@@ -200,10 +223,13 @@ def next_nag(r, t):
     if r.get("press"):
         at = t + timedelta(minutes=NAG_PRESS)
     else:
+        if r["nag"] >= NAG_MAX and r["text"].startswith(INFO):
+            return None
         often = r["nag"] < NAG_MAX   # первые два повтора — всегда, даже поздно вечером
         at = t + timedelta(minutes=NAG_MIN if often else NAG_HOUR)
-        if not often and (at.hour >= QUIET[0] or at.hour < QUIET[1]):
-            at = (at + timedelta(days=1 if at.hour >= QUIET[0] else 0)).replace(hour=QUIET[1], minute=0)
+        local = at.astimezone(owner_tz())
+        if not often and (local.hour >= QUIET[0] or local.hour < QUIET[1]):
+            at = (local + timedelta(days=1 if local.hour >= QUIET[0] else 0)).replace(hour=QUIET[1], minute=0).astimezone(TZ)
     if at - datetime.fromisoformat(r["since"]) > timedelta(days=NAG_DAYS):
         return None
     if r["repeat"] != "none" and at >= next_time(datetime.fromisoformat(r["at"]), r["repeat"], r.get("dom")):
