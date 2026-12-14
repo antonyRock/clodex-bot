@@ -6,7 +6,11 @@
   Text: что напомнить
   At: 2026-11-08 20:30        (или In: 30m / 2h / 1d — через сколько)
   Repeat: none | daily | weekdays | weekly | monthly
+  Until: press                (необязательно: повторять каждые 10 минут, и ночью — для посадки, таблеток)
   END_REMIND
+
+Без нажатия напоминание не замолкает: два повтора через 15 минут, дальше раз в час, ночью (23:00–8:00) молчит.
+Не дольше двух суток, а повторяющееся — до следующего срока.
 
   REMIND_CANCEL
   Text: часть текста напоминания (или * — все)
@@ -20,7 +24,11 @@ from zoneinfo import ZoneInfo
 TZ = ZoneInfo("Europe/Moscow")
 FILE = "/root/tg-bot/reminders.json"
 NAG_MIN = 15      # нет нажатия — повторить через столько минут
-NAG_MAX = 2       # сколько раз повторять
+NAG_MAX = 2       # столько частых повторов, дальше — раз в час
+NAG_HOUR = 60
+NAG_PRESS = 10    # Until: press — шаг без перехода на час и без ночной паузы
+NAG_DAYS = 2      # дольше стольких суток не повторяем
+QUIET = (23, 8)   # ночью повторы не шлём (первый показ — всегда вовремя)
 REPEATS = {"none", "daily", "weekdays", "weekly", "monthly"}
 REPEAT_RU = {"daily": "каждый день", "weekdays": "по будням", "weekly": "каждую неделю", "monthly": "каждый месяц"}
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
@@ -118,7 +126,7 @@ def describe(r):
 
 def add(chat, block):
     """Блок REMIND → запись. Возвращает (текст подтверждения, id или None)."""
-    hdr = dict(re.findall(r"^(Text|At|In|Repeat):\s*(.*?)\s*$", block, flags=re.M))
+    hdr = dict(re.findall(r"^(Text|At|In|Repeat|Until):\s*(.*?)\s*$", block, flags=re.M))
     text = hdr.get("Text", "").strip()
     if not text:
         return "⚠️ Напоминание не поставлено: нет текста.", None
@@ -134,7 +142,8 @@ def add(chat, block):
             return f"⚠️ Напоминание «{text}» не поставлено: время {human(at)} уже прошло.", None
         at = next_time(at, repeat, dom)
     r = {"id": uuid.uuid4().hex[:8], "chat": chat, "text": text, "at": at.isoformat(), "repeat": repeat,
-         "snooze": None, "nag": 0, "msg": None, "dom": dom, "created": now().isoformat()}
+         "snooze": None, "nag": 0, "msg": None, "dom": dom, "created": now().isoformat(),
+         "press": (hdr.get("Until") or "").strip().lower() == "press"}
     with _lock, _flock():
         items = load(); items.append(r); save(items)
     return f"⏰ Напомню {describe(r)}", r["id"]
@@ -186,29 +195,45 @@ def buttons(r):
          {"text": "Завтра", "callback_data": f"rm:sn:{k}:1440"}]]}
 
 
+def next_nag(r, t):
+    """Когда повторить без нажатия. None — хватит: вышло NAG_DAYS или повторяющемуся подошёл следующий срок."""
+    if r.get("press"):
+        at = t + timedelta(minutes=NAG_PRESS)
+    else:
+        often = r["nag"] < NAG_MAX   # первые два повтора — всегда, даже поздно вечером
+        at = t + timedelta(minutes=NAG_MIN if often else NAG_HOUR)
+        if not often and (at.hour >= QUIET[0] or at.hour < QUIET[1]):
+            at = (at + timedelta(days=1 if at.hour >= QUIET[0] else 0)).replace(hour=QUIET[1], minute=0)
+    if at - datetime.fromisoformat(r["since"]) > timedelta(days=NAG_DAYS):
+        return None
+    if r["repeat"] != "none" and at >= next_time(datetime.fromisoformat(r["at"]), r["repeat"], r.get("dom")):
+        return None
+    return at
+
+
 def due():
     """Что пора прислать: список (запись, повтор ли это). Время следующего показа сдвигается сразу,
-    чтобы при сбое отправки не было потока одинаковых сообщений. После последнего повтора
-    разовое ждёт нажатия 2 суток (кнопки работают), повторяющееся встаёт на следующий раз."""
+    чтобы при сбое отправки не было потока одинаковых сообщений. Повторы — пока не нажмут кнопку (next_nag)."""
     out, t = [], now()
     with _lock, _flock():
         items = load()
         for r in items:
-            if r["nag"] > NAG_MAX:   # разовое, прозвонило все разы — ждёт кнопки
-                if datetime.fromisoformat(r["at"]) < t - timedelta(days=2):
+            at = datetime.fromisoformat(r["snooze"] or r["at"])
+            if r["nag"] > NAG_MAX and not r["snooze"]:   # запись старой версии: отзвонила своё и ждала кнопки
+                if at < t - timedelta(days=NAG_DAYS):
                     r["at"] = None
                 continue
-            at = datetime.fromisoformat(r["snooze"] or r["at"])
             if at > t:
                 continue
             out.append((dict(r), r["nag"] > 0))
-            if r["nag"] < NAG_MAX:
-                r["snooze"] = (t + timedelta(minutes=NAG_MIN)).isoformat()
-                r["nag"] += 1
-            elif r["repeat"] != "none":
-                finish(r)
+            if r["nag"] == 0:
+                r["since"] = t.isoformat()
+            r.setdefault("since", r["at"])
+            nag = next_nag(r, t)
+            if nag:
+                r["snooze"], r["nag"] = nag.isoformat(), r["nag"] + 1
             else:
-                r["snooze"], r["nag"] = None, NAG_MAX + 1
+                finish(r)
         save([r for r in items if r.get("at")])
     return out
 
@@ -269,10 +294,12 @@ def stamp():
 def system_note():
     return (
         "Напоминания на точное время РАБОТАЮТ: бот сам пришлёт сообщение в этот чат в нужную минуту, "
-        "с кнопками «Готово» и «Отложить»; без нажатия повторит ещё 2 раза через 15 минут. "
+        "с кнопками «Готово» и «Отложить»; без нажатия повторяет: 2 раза через 15 минут, дальше раз в час, ночью молчит. "
         "Не говори, что механизма нет, и не ставь задачу на Mac. Если пользователь просит напомнить — выведи блок "
         "ровно такого вида (время московское; At — абсолютное, In — через сколько: 30m, 2h, 1d):\n"
         "REMIND\nText: что напомнить, коротко\nAt: ГГГГ-ММ-ДД ЧЧ:ММ\nRepeat: none\nEND_REMIND\n"
+        "Пропустить нельзя (посадка на рейс, лекарство) или пользователь просит «пока не нажму» — добавь перед END_REMIND строку "
+        "«Until: press»: повтор каждые 10 минут, в том числе ночью. "
         "Repeat: none, daily, weekdays, weekly или monthly. Время без даты — ближайшее такое время; "
         "«утром» без часа — 9:00, «вечером» — 19:00, «днём» — 13:00; если неясно — уточни. "
         "Текущее время бот пишет в начале каждого сообщения пользователя: [Сейчас по Москве: …]. "

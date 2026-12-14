@@ -8,6 +8,7 @@ import reminders  # напоминания на точное время (reminde
 import pults  # пересборка пультов, если агент поменял задачи (pults.py рядом)
 import shots  # снимки пультов для ответа в Telegram (shots.py и page_shot.py рядом)
 import filelib  # команда «файлы»: последние файлы и поиск (filelib.py рядом)
+import deferred  # отложенные задачи: список и запуск по кнопке (deferred.py рядом)
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 
 TOKEN = os.environ["TG_TOKEN"]
@@ -196,7 +197,12 @@ def _api(method, data=None, files=None, timeout=70):
         return json.load(r)
 
 
-NEW_BUTTON = json.dumps({"inline_keyboard": [[{"text": "🆕 Новый чат", "callback_data": "new"}]]})
+def new_button():
+    """Кнопки под ответом агента; в теме — ещё «Прочитано»: снимает с темы значок непрочитанного."""
+    row = [{"text": "🆕 Новый чат", "callback_data": "new"}]
+    if topics.cur():
+        row.insert(0, {"text": "✓ Прочитано", "callback_data": "rd"})
+    return json.dumps({"inline_keyboard": [row]}, ensure_ascii=False)
 
 
 def to_html(text):
@@ -247,7 +253,7 @@ def send_rich(chat, text, button=False):
     """Ответ с таблицей — одним rich-сообщением (sendRichMessage, Markdown → таблица Telegram). Возвращает номер сообщения или None."""
     data = {"chat_id": chat, "rich_message": json.dumps({"markdown": text}, ensure_ascii=False)}
     if button:
-        data["reply_markup"] = NEW_BUTTON
+        data["reply_markup"] = new_button()
     try:
         return api("sendRichMessage", data)["result"]["message_id"]
     except Exception as e:
@@ -285,7 +291,7 @@ def send(chat, text, html=False, button=False):
     for n, part in enumerate(parts):
         data = {"chat_id": chat, "text": part, "disable_web_page_preview": "true"}
         if button and n == len(parts) - 1:
-            data["reply_markup"] = NEW_BUTTON
+            data["reply_markup"] = new_button()
         try:
             if html:
                 try:
@@ -663,12 +669,14 @@ HELP = ("📋 Команды\n"
         "/status (или слово «статус») — статус системы: службы, разборы, лимиты\n"
         "/reminders (или слово «напоминания») — список напоминаний, отменить кнопкой\n"
         "/topics — список тем; /topics on | off — включить или выключить темы\n"
+        "/deferred (или «отложенные задачи») — список отложенного; задачу для сервера можно запустить кнопкой\n"
         "/files (или слово «файлы») — последние файлы кнопками; «найди файл <слово>» — поиск по названию\n\n"
         "Без команд:\n"
         "• текст, голосовые, фото и файлы — просто присылайте;\n"
         "• «Ответить» (свайп) на ответ агента — продолжить тот диалог, где он написан;\n"
         "• «напомни завтра в 9 позвонить в банк» — бот пришлёт напоминание в этот чат;\n"
         "• «создай тему ремонт» — отдельная тема со своей сессией агента;\n"
+        "• «переименуй тему в Ремонт кухни» — внутри темы; значок ❗️ у темы — есть ответ, который вы ещё не открыли;\n"
         "• «да» / «нет» — отправить или отменить черновик письма.")
 COMMANDS = [("help", "список команд"), ("new", "новый чат"), ("limits", "лимиты подписки Claude"),
             ("claude", "отвечает Claude"), ("codex", "отвечает Codex"), ("model", "модель Claude"), ("status", "статус системы"),
@@ -703,6 +711,8 @@ def deliver(chat, text, engine):
     text = re.sub(r"^REMIND_CANCEL[ \t]*\n.*?\nEND_REMIND_CANCEL[ \t]*$\n?", "", text, flags=re.S | re.M)
     text = re.sub(r"^REMIND[ \t]*\n.*?\nEND_REMIND[ \t]*$\n?", "", text, flags=re.S | re.M).strip()
     text, shot_blocks = shots.extract(text)
+    renames = topics.RENAME_LINE.findall(text)
+    text = topics.RENAME_LINE.sub("", text)
     new_topics = topics.TOPIC_LINE.findall(text)
     text = topics.TOPIC_LINE.sub("", text).strip()
     sign_blocks = re.findall(r"SIGN_DOC\s*\n(.*?)\nEND_SIGN", text, flags=re.S)
@@ -725,6 +735,8 @@ def deliver(chat, text, engine):
             send_file(chat, path)
         else:
             send(chat, f"Файл не найден: {path}")
+    if renames and topics.cur():
+        rename_topic(chat, topics.cur(), renames[-1], by="агент")
     for t in new_topics[:2]:
         if not topics.cur():   # из темы новые темы не заводим
             open_topic(chat, t, by="агент")
@@ -832,8 +844,8 @@ def reminder_loop():
                 head = "🔁 Напоминаю ещё раз" if again else "⏰ Напоминание"
                 tail = f"\n(опоздал на {int(late)} мин: бот был недоступен)" if late > 5 and not again else ""
                 if r.get("msg") and again:
-                    try:  # кнопки только под последним повтором
-                        api("editMessageReplyMarkup", {"chat_id": r["chat"], "message_id": r["msg"]}, timeout=10)
+                    try:  # прошлый показ убрать: повторов много, в чате остаётся один — последний, с кнопками
+                        api("deleteMessage", {"chat_id": r["chat"], "message_id": r["msg"]}, timeout=10)
                     except Exception:
                         pass
                 mid = send_markup(r["chat"], f"{head}\n{r['text']}{tail}", reminders.buttons(r))
@@ -902,6 +914,7 @@ def worker():
         except Exception as e:
             log("worker error", repr(e))
             send(chat, f"Ошибка бота: {e}")
+        topic_unread(chat, thread, True)
 
 
 def files_prompt(files, caption):
@@ -1155,6 +1168,101 @@ def open_topic(chat, title, by="владелец"):
     send(chat, f"📌 Создал тему «{title}»: {topic_link(tid)}")
 
 
+def deferred_button(chat, msg, parts):
+    """Кнопки отложенных задач: показать карточку, запустить (привязана к тексту записи), не надо."""
+    action = parts[0] if parts else ""
+    if action == "show" and len(parts) == 2:
+        return send_markup(chat, *deferred.card(parts[1]))
+    try:   # кнопки убрать, чтобы не запустить второй раз
+        api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id")}, timeout=10)
+    except Exception:
+        pass
+    if action != "run" or len(parts) != 3:
+        return
+    thread = topics.cur()
+    before = pults.snapshot()
+
+    def report(t, text, commits):
+        topics.set_cur(thread)
+        if commits:
+            text += "\n\n🔧 Код готов, но не выложен: " + "; ".join(c.split(" ", 1)[-1] for c in commits) + ". Выложить — скажите агенту на компьютере или сайте «деплой»."
+        chatlog("агент (отложенная задача)", f"{t['title']}\n{text}")
+        send(chat, f"🏁 **{t['title']}**\n\n{text}", html=True)
+        topic_unread(chat, thread, True)
+        if pults.snapshot() != before:
+            try:
+                ok, lines = pults.rebuild()
+                if not ok:
+                    send(chat, "\n".join(lines))
+            except Exception as e:
+                log("pults error", repr(e))
+    model = MODELS.get(load_state().get("claude_model"), MODELS["default"])[1]
+    note = deferred.start(parts[1], parts[2], CLAUDE, agent_env(), model, report)
+    chatlog("я", f"кнопка «Запустить» у задачи {parts[1]} → {note.splitlines()[0]}")
+    send(chat, note)
+
+
+def api_error(e):
+    """Текст ошибки Telegram из HTTPError (тело читается один раз) или сама ошибка."""
+    try:
+        return json.load(e).get("description") or str(e)
+    except Exception:
+        return str(e)
+
+
+def edit_topic(chat, thread, **fields):
+    """editForumTopic. Возвращает None или текст ошибки; удалённую в Telegram тему помечает убранной."""
+    try:
+        _api("editForumTopic", {"chat_id": chat, "message_thread_id": thread, **fields}, timeout=15)
+        return None
+    except Exception as e:
+        err = api_error(e)
+        if "TOPIC_ID_INVALID" in err or "thread not found" in err:
+            topics.mark(thread, removed=time.time())
+            return "темы уже нет в Telegram"
+        log("editForumTopic error", thread, err)
+        return err
+
+
+_unread_icon = None
+
+
+def topic_unread(chat, thread, on):
+    """Значок непрочитанного у темы: поставить после ответа, снять, когда владелец написал или нажал кнопку в теме.
+    Сбой значка не мешает ответу."""
+    global _unread_icon
+    t = topics.load().get(str(thread)) if thread else None
+    if not t or t.get("removed") or bool(t.get("unread")) == on:
+        return
+    try:
+        if on and not _unread_icon:
+            _unread_icon = next(s["custom_emoji_id"] for s in _api("getForumTopicIconStickers", timeout=15)["result"]
+                                if s.get("emoji") == topics.UNREAD_EMOJI)
+        if edit_topic(chat, thread, icon_custom_emoji_id=_unread_icon if on else t.get("icon", "")) is None:
+            topics.mark(thread, unread=on)
+    except Exception as e:
+        log("topic icon error", repr(e))
+
+
+def rename_topic(chat, thread, title, by="владелец"):
+    """Переименовать тему. Переименование агентом — без сообщения в чат, если тема и так названа."""
+    title = topics.clean(title)
+    if not title:
+        return send(chat, "Не понял новое название. Пример: «переименуй тему в Поездка в Китай».")
+    old = topics.name(thread)
+    if title == old:
+        return None if by == "агент" else send(chat, f"Тема уже называется «{title}».")
+    same = topics.find(chat, title)
+    if same and same != thread:
+        return None if by == "агент" else send(chat, f"Тема «{title}» уже есть: {topic_link(same)}. Выберите другое название.")
+    err = edit_topic(chat, thread, name=title)
+    if err:
+        return send(chat, f"Не смог переименовать тему «{old}»: {err}.")
+    topics.mark(thread, name=title, implicit=False)
+    chatlog("бот", f"переименовал тему «{old}» → «{title}» ({by})")
+    send(chat, f"✏️ Тема «{old}» теперь «{title}».")
+
+
 def topics_command(chat, arg):
     """/topics on | off — включить или выключить темы в личном чате; без аргумента — список тем."""
     if arg in ("on", "off"):
@@ -1172,7 +1280,8 @@ def topics_command(chat, arg):
     rows = [(k, v) for k, v in topics.load().items() if v.get("chat") == chat and not v.get("removed")]
     if not rows:
         return send(chat, "Тем пока нет. Новая тема — «создай тему <название>». Включить или выключить темы — /topics on | off.")
-    return send(chat, "📌 Темы\n" + "\n".join(f"• {v.get('name')} — {topic_link(k)}" for k, v in rows))
+    return send(chat, "📌 Темы\n" + "\n".join(f"• {topics.UNREAD_EMOJI + ' ' if v.get('unread') else ''}{v.get('name')} — {topic_link(k)}" for k, v in rows)
+                + "\n\nПереименовать — «переименуй тему в …» внутри темы. Порядок — закрепите нужные темы в списке Telegram.")
 
 
 def topic_button(chat, msg, parts):
@@ -1206,9 +1315,17 @@ def topic_button(chat, msg, parts):
 
 
 def topic_loop():
-    """Раз в час: темы без сообщений 14 дней — спросить, убрать ли."""
+    """Раз в час: темы без сообщений 14 дней — спросить, убрать ли. Раз в сутки — забыть темы, которые удалили в самом Telegram."""
+    checked = 0
     while True:
         try:
+            if time.time() - checked > 86400:   # об удалении темы Telegram боту не сообщает; правка с тем же названием это показывает
+                checked = time.time()
+                for tid, t in topics.alive().items():
+                    if t.get("name") in (None, f"Тема {tid}"):   # настоящего названия не знаем — не затереть его
+                        continue
+                    edit_topic(t["chat"], tid, name=t["name"])
+                    time.sleep(2)   # лимит Telegram на частоту
             for chat, tid, title in topics.idle():
                 kb = {"inline_keyboard": [[{"text": "🗑 Убрать", "callback_data": f"tp:del:{tid}"},
                                            {"text": "Оставить", "callback_data": f"tp:keep:{tid}"}]]}
@@ -1304,8 +1421,13 @@ def handle_callback(cb):
     chat = (cb.get("message") or {}).get("chat", {}).get("id")
     topics.set_cur(topics.thread_of(cb.get("message") or {}))
     data = str(cb.get("data", ""))
+    topic_unread(chat, topics.cur(), False)
+    if data == "rd":
+        return
     if data.startswith("tp:") and chat:
         return topic_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    if data.startswith("df:") and chat:
+        return deferred_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data.startswith("fl:") and chat:
         return file_button(chat, data[3:])
     if data.startswith("ru:") and chat:
@@ -1517,8 +1639,12 @@ def handle(msg):
         t = msg.get("forum_topic_created") or msg.get("forum_topic_edited") or {}
         if thread and t.get("name"):
             topics.touch(chat, thread, t["name"])
+            topics.mark(thread, implicit=bool(t.get("is_name_implicit")))
+        if thread and "icon_custom_emoji_id" in t:   # свой значок владельца: вернуть его, когда снимем значок непрочитанного
+            topics.mark(thread, icon=t["icon_custom_emoji_id"], unread=False)
         return
     topics.touch(chat, thread)
+    topic_unread(chat, thread, False)
     text = msg.get("text") or ""
     caption = msg.get("caption") or ""
     if text.startswith("/topics"):
@@ -1532,6 +1658,15 @@ def handle(msg):
     if m:
         chatlog("я", text)
         return open_topic(chat, m.group(1))
+    if text.strip().lower().strip(".!?") in deferred.WORDS:
+        chatlog("я", text)
+        return send_markup(chat, *deferred.listing())
+    ren = topics.parse_rename(text, chat)
+    if ren:
+        chatlog("я", text)
+        if not (ren[0] or thread):
+            return send(chat, "Какую тему? Напишите это внутри самой темы или «переименуй тему <старое название> в <новое>».")
+        return rename_topic(chat, ren[0] or thread, ren[1])
     if text.startswith("/start") or text.startswith("/help"):
         return send(chat, HELP)
     if text.startswith("/limits"):
@@ -1624,6 +1759,9 @@ def main():
         api("setChatMenuButton", {"menu_button": json.dumps({"type": "default"})})
     except Exception as e:
         log("menu reset error", e)
+    cut = deferred.interrupted()
+    if cut and len(ALLOWED) == 1:
+        send(next(iter(ALLOWED)), f"⚠️ Перезапуск бота прервал задачу: {cut['title']}. Запустить снова — «отложенные задачи».")
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=flush_groups, daemon=True).start()
     threading.Thread(target=reminder_loop, daemon=True).start()
