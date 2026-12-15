@@ -154,6 +154,8 @@ def main():
         run("systemctl", "enable", "--now", "ai-news.timer")   # новости ИИ в 11:00
     if any(rel.endswith(("meet-nudge.timer", "meet-nudge.service")) for rel, _ in changes):
         run("systemctl", "enable", "--now", "meet-nudge.timer")   # встречи: повестка до, итоги после — 10:00 и 19:00
+    if any(rel.endswith(("suggest.timer", "suggest.service")) for rel, _ in changes):
+        run("systemctl", "enable", "--now", "suggest.timer")   # агент предложений — 13:00
     if "tgread" in parts or any(re.search(r"tg-(collect|review|evening|fpv-news)\.", rel) for rel, _ in changes):
         setup_tgread()
     if "bot" in parts or "systemd" in parts:

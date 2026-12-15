@@ -1,0 +1,7 @@
+[Unit]
+Description=Suggestions agent 13:00 MSK every day
+[Timer]
+OnCalendar=*-*-* 13:00:00
+Persistent=false
+[Install]
+WantedBy=timers.target

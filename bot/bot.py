@@ -1410,6 +1410,46 @@ def fpv_button(chat, m, action, did):
     threading.Thread(target=run, daemon=True).start()
 
 
+def suggest_button(chat, msg, parts):
+    """Кнопки под предложениями агента (suggest.py): «Сделай» — предложение уходит агенту бота в этой же теме;
+    «Не надо» и «Позже» — только отметка, её агент предложений видит завтра. Ряд нажатого пункта убирается."""
+    if len(parts) != 2 or parts[0] not in ("do", "no", "later") or not re.fullmatch(r"\d{4}-\d{2}-\d{2}-\d{1,2}", parts[1]):
+        return
+    action, sid = parts
+    import suggest   # suggest.py рядом: путь к файлу предложений и имя агента
+    rows = suggest.load_store()
+    item = next((r for r in rows if r.get("id") == sid), None)
+    kb = [row for row in ((msg.get("reply_markup") or {}).get("inline_keyboard") or [])
+          if not any(sid in (b.get("callback_data") or "") for b in row)]
+    try:
+        api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id"),
+                                       "reply_markup": json.dumps({"inline_keyboard": kb})}, timeout=10)
+    except Exception as e:
+        log("suggest markup", repr(e))
+    if not item:
+        return send(chat, "Не нашёл это предложение в списке — возможно, файл предложений правили.")
+    if item.get("status") in ("do", "no"):
+        return
+    item["status"] = action
+    item["answered"] = datetime.now().isoformat(timespec="minutes")
+    try:
+        suggest.save_store(rows)
+    except Exception as e:
+        log("suggest store", repr(e))
+    name = suggest.params().get("name") or "агент предложений"
+    chatlog("я", f"предложение {sid} ({name}): {action}")
+    if action != "do":
+        return
+    prompt = (f"[служебное] Владелец нажал «Сделай» под предложением агента «{name}» (фоновый агент, раз в день предлагает шаги по новому в базе).\n"
+              f"Предложение: {item.get('text', '')}\n"
+              f"Почему: {item.get('why', '')}\n"
+              f"Источник: {item.get('source', '')}\n"
+              f"Что сделать: {item.get('do') or item.get('text', '')}\n"
+              "Сделай это по правилам базы. Письма и сообщения людям не отправляй — только черновик на проверку. "
+              "Новую задачу в базу ставь, только если это и есть суть предложения. Ответ — коротко: что сделано и где результат.")
+    jobs.put((chat, prompt))
+
+
 def handle_callback(cb):
     """Нажатие кнопки под ответом."""
     uid = cb.get("from", {}).get("id")
@@ -1431,6 +1471,8 @@ def handle_callback(cb):
         return deferred_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data.startswith("fl:") and chat:
         return file_button(chat, data[3:])
+    if data.startswith("sg:") and chat:
+        return suggest_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data.startswith("ru:") and chat:
         return rules_undo_button(chat, cb.get("message") or {}, data[3:])
     if data == "new" and chat:
