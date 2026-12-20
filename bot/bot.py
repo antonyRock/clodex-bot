@@ -8,6 +8,7 @@ import reminders  # напоминания на точное время (reminde
 import pults  # пересборка пультов, если агент поменял задачи (pults.py рядом)
 import shots  # снимки пультов для ответа в Telegram (shots.py и page_shot.py рядом)
 import filelib  # команда «файлы»: последние файлы и поиск (filelib.py рядом)
+import daylist  # список дел на день с кнопками (daylist.py рядом)
 import deferred  # отложенные задачи: список и запуск по кнопке (deferred.py рядом)
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 
@@ -123,7 +124,7 @@ SYSTEM = (
     "Проверку задач и сборку пультов бот в любом случае запускает сам после твоего ответа, если ты менял файлы задач, реестр проектов "
     "или финансы (оплаты, подписки, календарь платежей); можешь запустить и сам, если нужен результат внутри ответа. "
     "Не откладывай из-за них задачу и не пиши, что пульт обновить нельзя. "
-    + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() + topics.SYSTEM_NOTE +
+    + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() + daylist.system_note() + topics.SYSTEM_NOTE +
     "Почта пользователя __GMAIL__: важные письма за последние дни лежат в "
     "__ПАПКА_АГЕНТА__/07_Важные письма/ГГГГ-ММ.md (отправитель, тема, суть, Message-ID, начало текста). "
     "Отправка писем из бота РАБОТАЕТ (Gmail SMTP, проверено __ДАТА_ПОПОЛНЕНИЯ__). Не говори, что инструмента для почты нет, "
@@ -670,6 +671,7 @@ HELP = ("📋 Команды\n"
         "/reminders (или слово «напоминания») — список напоминаний, отменить кнопкой\n"
         "/topics — список тем; /topics on | off — включить или выключить темы\n"
         "/deferred (или «отложенные задачи») — список отложенного; задачу для сервера можно запустить кнопкой\n"
+        "/day (или «дела на завтра», «дела на пятницу», «дела 16.12») — список на день, дела закрываются кнопками\n"
         "/files (или слово «файлы») — последние файлы кнопками; «найди файл <слово>» — поиск по названию\n\n"
         "Без команд:\n"
         "• текст, голосовые, фото и файлы — просто присылайте;\n"
@@ -712,6 +714,8 @@ def deliver(chat, text, engine):
     text = re.sub(r"^REMIND_CANCEL[ \t]*\n.*?\nEND_REMIND_CANCEL[ \t]*$\n?", "", text, flags=re.S | re.M)
     text = re.sub(r"^REMIND[ \t]*\n.*?\nEND_REMIND[ \t]*$\n?", "", text, flags=re.S | re.M).strip()
     text, shot_blocks = shots.extract(text)
+    days = [daylist.parse_day(w) for w in daylist.LINE.findall(text)]
+    text = daylist.LINE.sub("", text).strip()
     renames = topics.RENAME_LINE.findall(text)
     text = topics.RENAME_LINE.sub("", text)
     new_topics = topics.TOPIC_LINE.findall(text)
@@ -736,6 +740,8 @@ def deliver(chat, text, engine):
             send_file(chat, path)
         else:
             send(chat, f"Файл не найден: {path}")
+    for d in [d for d in days if d][:2]:
+        day_list(chat, d)
     if renames and topics.cur():
         rename_topic(chat, topics.cur(), renames[-1], by="агент")
     for t in new_topics[:2]:
@@ -1169,6 +1175,52 @@ def open_topic(chat, title, by="владелец"):
     send(chat, f"📌 Создал тему «{title}»: {topic_link(tid)}")
 
 
+def send_html(chat, text, kb=None, edit=None):
+    """Готовый HTML с кнопками; edit — номер сообщения, которое заменить. Возвращает номер сообщения или None."""
+    data = {"chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": "true",
+            "reply_markup": json.dumps(kb or {"inline_keyboard": []}, ensure_ascii=False)}
+    try:
+        if edit:
+            api("editMessageText", {**data, "message_id": edit})
+            return edit
+        return api("sendMessage", data)["result"]["message_id"]
+    except Exception as e:
+        log("send_html error", api_error(e))
+
+
+day_cards = {}   # карточка дела → (сообщение со списком, день): после правки обновить список
+
+
+def day_list(chat, d):
+    text, kb = daylist.render(d)
+    mid = send_html(chat, text, kb)
+    if not mid:
+        send(chat, "Не смог показать список дел. Спросите ещё раз словами.")
+    chatlog("бот", "список дел:\n" + re.sub(r"<[^>]+>", "", text))
+
+
+def day_button(chat, msg, parts):
+    """Кнопки списка дел: s — карточка, d — выбор даты, c / x / m — сделано, отменить, перенести."""
+    if len(parts) < 3:
+        return
+    action, rid, digest, mid = parts[0], parts[1], parts[2], msg.get("message_id")
+    if action == "s":
+        new = send_html(chat, *daylist.card(rid, digest))
+        day = re.search(r"(\d{1,2}) (" + "|".join(reminders.MONTHS) + ")", msg.get("text") or "")
+        if new and day:
+            day_cards[new] = (mid, daylist.parse_day(f"{day.group(1)}.{reminders.MONTHS.index(day.group(2)) + 1}"))
+        return
+    if action == "d":
+        return send_html(chat, *daylist.card(rid, digest, dates=True), edit=mid)
+    ok, note = daylist.act(action, rid, digest, parts[3] if len(parts) > 3 else "")
+    chatlog("я", f"кнопка в списке дел → {note}")
+    import html
+    send_html(chat, html.escape(note), edit=mid)
+    lst = day_cards.pop(mid, None)
+    if ok and lst and lst[1]:
+        send_html(chat, *daylist.render(lst[1]), edit=lst[0])
+
+
 def deferred_button(chat, msg, parts):
     """Кнопки отложенных задач: показать карточку, запустить (привязана к тексту записи), не надо."""
     action = parts[0] if parts else ""
@@ -1467,6 +1519,8 @@ def handle_callback(cb):
         return
     if data.startswith("tp:") and chat:
         return topic_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    if data.startswith("dl:") and chat:
+        return day_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data.startswith("df:") and chat:
         return deferred_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data.startswith("fl:") and chat:
@@ -1708,6 +1762,10 @@ def handle(msg):
     if m:
         chatlog("я", text)
         return send(chat, reminders.set_owner_tz(m.group(1)))
+    day = daylist.asked(text)
+    if day:
+        chatlog("я", text)
+        return day_list(chat, day)
     ren = topics.parse_rename(text, chat)
     if ren:
         chatlog("я", text)
