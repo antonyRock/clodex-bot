@@ -11,6 +11,7 @@ import filelib  # команда «файлы»: последние файлы �
 import daylist  # список дел на день с кнопками (daylist.py рядом)
 import deferred  # отложенные задачи: список и запуск по кнопке (deferred.py рядом)
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
+import batch
 
 TOKEN = os.environ["TG_TOKEN"]
 ALLOWED = {int(x) for x in os.environ.get("TG_ALLOWED", "").split(",") if x.strip()}
@@ -1048,11 +1049,14 @@ def flush_groups():
         now = time.time()
         with lock:
             ready = [k for k, g in groups.items() if now - g["t"] > 3]
-            for k in ready:
-                g = groups.pop(k)
-                topics.set_cur(g.get("thread"))
-                jobs.put((g["chat"], files_prompt(g["files"], g["caption"])))
-                topics.set_cur(None)
+            albums = [groups.pop(k) for k in ready]
+            hold = {(g["chat"], g.get("thread")) for g in groups.values()}   # альбом ещё докачивается — текст ждёт его
+        for g in albums:   # альбом — часть общего запроса: подпись или текст следом склеятся с ним (batch.py)
+            batch.add(g["chat"], g.get("thread"), files_prompt(g["files"], g["caption"]), None, g.get("order", 0))
+        for chat, thread, prompt, target in batch.ready(hold=hold):
+            topics.set_cur(thread)
+            jobs.put((chat, prompt, target))
+            topics.set_cur(None)
 
 
 def new_dialog(chat):
@@ -1724,6 +1728,22 @@ def seen(msg):
         log("reaction error", repr(e)[:200])
 
 
+def forwarded(msg):
+    """Пометка для агента: сообщение переслано, от кого (Bot API forward_origin)."""
+    o = msg.get("forward_origin")
+    if not o:
+        return ""
+    u, c = o.get("sender_user") or {}, o.get("sender_chat") or o.get("chat") or {}
+    who = (" ".join(x for x in (u.get("first_name"), u.get("last_name")) if x) or o.get("sender_user_name")
+           or c.get("title") or "скрыто")
+    return f"[Переслано от: {who}]\n"
+
+
+def queue(chat, msg, prompt, target=None):
+    """Запрос агенту — через склейку: сообщения подряд уходят одним запросом (batch.py)."""
+    batch.add(chat, topics.cur(), prompt, target, msg.get("message_id", 0))
+
+
 def handle(msg):
     chat = msg["chat"]["id"]
     uid = msg.get("from", {}).get("id")
@@ -1808,8 +1828,8 @@ def handle(msg):
         chatlog("я", "отменил отправку письма")
         return send(chat, "Отменил, письмо не отправлено.")
     if text:
-        body, target = with_reply(chat, msg, text)
-        return seen(msg) or jobs.put((chat, with_tgtasks(msg, with_meet(msg, with_nudge(msg, with_brief(msg, body)))), target))
+        body, target = with_reply(chat, msg, forwarded(msg) + text)
+        return seen(msg) or queue(chat, msg, with_tgtasks(msg, with_meet(msg, with_nudge(msg, with_brief(msg, body)))), target)
     voice = msg.get("voice") or msg.get("audio") or msg.get("video_note")
     if voice:
         seen(msg)   # сразу, до распознавания: оно занимает время
@@ -1826,8 +1846,8 @@ def handle(msg):
         if not said:
             return send(chat, "Голосовое пустое или неразборчивое.")
         send(chat, f"🎙 {said}")
-        body, target = with_reply(chat, msg, (caption + "\n" if caption else "") + said)
-        return jobs.put((chat, with_tgtasks(msg, with_meet(msg, with_nudge(msg, with_brief(msg, body)))), target))
+        body, target = with_reply(chat, msg, forwarded(msg) + (caption + "\n" if caption else "") + said)
+        return queue(chat, msg, with_tgtasks(msg, with_meet(msg, with_nudge(msg, with_brief(msg, body)))), target)
     fid, name = None, None
     if msg.get("photo"):
         fid = msg["photo"][-1]["file_id"]
@@ -1839,7 +1859,7 @@ def handle(msg):
     if not fid:
         # Стикер, геоточка, контакт, опрос, пересланное «расширенное» сообщение и всё новое —
         # не отказываем, а отдаём агенту содержимое как данные.
-        return seen(msg) or jobs.put((chat, unknown_prompt(msg, caption)))
+        return seen(msg) or queue(chat, msg, unknown_prompt(msg, caption))
     try:
         path = download(fid, INBOX, name)
     except Exception as e:
@@ -1849,12 +1869,13 @@ def handle(msg):
     mg = msg.get("media_group_id")
     if mg:
         with lock:
-            g = groups.setdefault(mg, {"chat": chat, "files": [], "caption": "", "t": 0, "thread": topics.cur()})
+            g = groups.setdefault(mg, {"chat": chat, "files": [], "caption": "", "t": 0, "thread": topics.cur(),
+                                       "order": msg["message_id"]})
             g["files"].append(path); g["caption"] = g["caption"] or caption; g["t"] = time.time()
         return seen(msg)
-    body, target = with_reply(chat, msg, files_prompt([path], caption))
+    body, target = with_reply(chat, msg, forwarded(msg) + files_prompt([path], caption))
     seen(msg)
-    jobs.put((chat, body, target))
+    queue(chat, msg, body, target)
 
 
 def main():
@@ -1885,7 +1906,8 @@ def main():
                 open(off_file, "w").write(str(offset))
                 try:
                     if "message" in u:
-                        handle(u["message"])
+                        with batch.handling():
+                            handle(u["message"])
                     elif "callback_query" in u:
                         handle_callback(u["callback_query"])
                 except Exception as e:
