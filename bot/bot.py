@@ -10,6 +10,7 @@ import shots  # снимки пультов для ответа в Telegram (sho
 import filelib  # команда «файлы»: последние файлы и поиск (filelib.py рядом)
 import daylist  # список дел на день с кнопками (daylist.py рядом)
 import deferred  # отложенные задачи: список и запуск по кнопке (deferred.py рядом)
+import selfdeploy  # выкладка кода отложенной задачи кнопкой владельца (selfdeploy.py рядом)
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 import batch
 
@@ -1244,10 +1245,18 @@ def deferred_button(chat, msg, parts):
 
     def report(t, text, commits):
         topics.set_cur(thread)
+        offer = None
         if commits:
-            text += "\n\n🔧 Код готов, но не выложен: " + "; ".join(c.split(" ", 1)[-1] for c in commits) + ". Выложить — скажите агенту на компьютере или сайте «деплой»."
+            try:
+                offer = selfdeploy.offer(t["id"])
+            except Exception as e:
+                log("selfdeploy offer error", repr(e))
+            if not offer:
+                text += "\n\n🔧 Код готов, но не выложен: " + "; ".join(c.split(" ", 1)[-1] for c in commits) + ". Выложить — скажите агенту на компьютере или сайте «деплой»."
         chatlog("агент (отложенная задача)", f"{t['title']}\n{text}")
         send(chat, f"🏁 **{t['title']}**\n\n{text}", html=True)
+        if offer:
+            send_markup(chat, *offer)
         topic_unread(chat, thread, True)
         if pults.snapshot() != before:
             try:
@@ -1260,6 +1269,39 @@ def deferred_button(chat, msg, parts):
     note = deferred.start(parts[1], parts[2], CLAUDE, agent_env(), model, report)
     chatlog("я", f"кнопка «Запустить» у задачи {parts[1]} → {note.splitlines()[0]}")
     send(chat, note)
+
+
+def selfdeploy_report(rec, text, ok):
+    topics.set_cur(rec.get("thread"))
+    chatlog("бот (выкладка кода)", text)
+    send(rec["chat"], text)
+    if ok and rec.get("msg"):   # выложено — кнопки под предложением больше не нужны
+        try:
+            api("editMessageReplyMarkup", {"chat_id": rec["chat"], "message_id": rec["msg"]}, timeout=10)
+        except Exception:
+            pass
+
+
+def selfdeploy_button(chat, msg, data):
+    """Кнопки под кодом отложенной задачи: выложить (привязана к коммиту), показать изменения, отклонить."""
+    p = selfdeploy.parse(data)
+    if not p:
+        return send(chat, "Кнопка устарела.")
+    act, br, sha = p
+    if act == "diff":
+        text, path = selfdeploy.diff_view(br, sha)
+        send(chat, text, html=True)
+        return send_file(chat, path) if path else None
+    chatlog("я", f"кнопка «{'Выложить' if act == 'go' else 'Отклонить'}» у ветки {br}, коммит {sha[:8]}")
+    if act == "no":
+        note = selfdeploy.reject(br, sha)
+        if note.startswith("✖️"):
+            try:
+                api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id")}, timeout=10)
+            except Exception:
+                pass
+        return send(chat, note)
+    send(chat, selfdeploy.start(br, sha, {"chat": chat, "thread": topics.cur(), "msg": msg.get("message_id")}, selfdeploy_report))
 
 
 def api_error(e):
@@ -1530,6 +1572,8 @@ def handle_callback(cb):
         return day_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data.startswith("df:") and chat:
         return deferred_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    if data.startswith("sd:") and chat:
+        return selfdeploy_button(chat, cb.get("message") or {}, data)
     if data.startswith("fl:") and chat:
         return file_button(chat, data[3:])
     if data.startswith("sg:") and chat:
@@ -1891,6 +1935,7 @@ def main():
     cut = deferred.interrupted()
     if cut and len(ALLOWED) == 1:
         send(next(iter(ALLOWED)), f"⚠️ Перезапуск бота прервал задачу: {cut['title']}. Запустить снова — «отложенные задачи».")
+    selfdeploy.resume(selfdeploy_report)   # бот перезапустил деплой кнопкой «Выложить» — дождаться и сообщить итог
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=flush_groups, daemon=True).start()
     threading.Thread(target=reminder_loop, daemon=True).start()
