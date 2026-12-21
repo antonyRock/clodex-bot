@@ -31,7 +31,7 @@ def main():
         if "online" not in r:
             print(r.get("text", "Нет ответа."))
             return sys.exit(1)
-        line = "💻 Mac на связи" if r["online"] else "💤 Mac не на связи (программа «Не спать» закрыта или Mac выключен)"
+        line = "💻 Mac на связи" if r["online"] else "💤 Mac не на связи (Mac выключен, без интернета или помощник не запущен)"
         if r.get("running"):
             line += f"; выполняет задачу {r['running']['min']} мин: {r['running']['text']}"
         if r.get("queued"):

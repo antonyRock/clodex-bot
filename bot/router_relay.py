@@ -211,7 +211,7 @@ class H(BaseHTTPRequestHandler):
                     return self.send(410, {"ok": False, "text": "Кнопка устарела (прошло больше 30 минут) — попросите ещё раз."})
                 if not mac_online():
                     mac_track(cid, state="не отправлено: Mac не на связи")
-                    return self.send(503, {"ok": False, "text": "Mac не на связи — задачу не отправил. Откройте «Не спать» и попросите ещё раз."})
+                    return self.send(503, {"ok": False, "text": "Mac не на связи — задачу не отправил. Проверьте, что Mac включён и в интернете, и попросите ещё раз."})
                 mac["queue"].append({**{k: v for k, v in p.items() if k != "token"}, "ts": time.time(), "confirmed": True})
                 mac_track(cid, state="подтверждено, в очереди")
                 cv.notify_all()
