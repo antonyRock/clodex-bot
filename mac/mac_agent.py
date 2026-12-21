@@ -12,7 +12,10 @@
   Оболочки нет, коннекторов claude.ai (почта, Notion и др.) нет.
 Обязательства (записать, купить, отправить) — только в задаче с флагом confirmed: его ставит сервер после нажатия
 владельцем кнопки «✅ Выполнять» в Telegram. Слова «подтвердил» в тексте задачи ничего не значат.
-Chrome агента запускает и закрывает сам этот скрипт — до и после задачи.
+Chrome агента запускает и закрывает сам этот скрипт — до и после задачи. Уже открыт видимый Chrome агента (владелец
+прошёл в нём проверку сайта или вошёл) — подключаемся к нему, не перезапускаем и не закрываем.
+Яндекс Браузер агента (2026-12-22) — если на этом Mac есть ~/bin/yandex_dlya_agenta.sh: отдельный профиль, порт 9223,
+окно в фоне. Остаётся открытым между задачами: сохраняются входы, пройденные проверки и вкладки («открой вторую ссылку»).
 
 Работает, только пока открыта программа «Не спать» (mac/ne_spat.applescript): закрыли её — скрипт выходит сам.
 Одна задача за раз; пока идёт задача, сервер считает Mac занятым, а не пропавшим.
@@ -31,6 +34,8 @@ WORK = os.path.expanduser(os.environ.get("CLAUDE_AI", "~/Yandex.Disk.localized/C
 HOME = os.path.expanduser("~")
 CHROME_START = f"{HOME}/bin/chrome_dlya_agenta.sh"
 CHROME_PROFILE = f"{HOME}/.chrome-agent-profile"
+YANDEX_START = f"{HOME}/bin/yandex_dlya_agenta.sh"
+CHROME_PORT, YANDEX_PORT = 9222, 9223
 APPLET = "Не спать.app/Contents/MacOS/applet"
 TASK_TIMEOUT = 15 * 60
 STALE = 30 * 60          # задача ждала Mac дольше 30 мин — не выполнять, бот уже сказал владельцу
@@ -55,6 +60,19 @@ SYSTEM = (
 )
 
 
+SYSTEM_YANDEX = (
+    " ЯНДЕКС БРАУЗЕР: на этом Mac уже открыт Яндекс Браузер агента с окном (порт 9223, инструменты mcp__yandex-agent__*). "
+    "Он основной для поиска и сайтов: Яндекс и его сервисы, Авито, Озон, другие российские сайты; просят «в браузере», «в Яндексе», "
+    "«найди на сайте» — работай в нём. Chrome агента — если этого требует скилл или Яндекс Браузер не справился. "
+    "Браузер между задачами не закрывается. Просьба продолжить («открой вторую ссылку», «пролистай дальше») — "
+    "сначала list_pages и смотри открытые вкладки. В конце оставь вкладку с результатом, лишние свои закрой; чужие не трогай. "
+    "Почту, Диск, Яндекс ID, оплату и банки не открывай, если задача прямо об этом не просит. "
+    "Сайт показал проверку «вы не робот» — сам её не проходи: оставь вкладку открытой и скажи, что её нужно пройти один раз "
+    "в окне Яндекс Браузера на Mac, потом повторить просьбу. "
+    "В ответе на поиск давай названия, цены и адреса страниц."
+)
+
+
 def log(*a):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
 
@@ -75,10 +93,42 @@ def claude_bin():
     raise RuntimeError("Не нашёл Claude Code на Mac (расширение VS Code)")
 
 
-def chrome(on):
+def browser_info(port):
+    """Ответ браузера на порту отладки; None — не запущен."""
+    try:
+        return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=3).read())
+    except Exception:
+        return None
+
+
+def chrome_open():
+    """Подготовить Chrome агента. True — запустили сами, после задачи закрыть; False — был открыт с окном, не трогать."""
+    info = browser_info(CHROME_PORT)
+    if info and "Headless" not in info.get("User-Agent", ""):
+        return False
+    chrome_close()
+    subprocess.run([CHROME_START], capture_output=True, timeout=30)
+    return True
+
+
+def chrome_close():
     subprocess.run(["pkill", "-f", f"user-data-dir={CHROME_PROFILE}"], capture_output=True)
-    if on:
-        subprocess.run([CHROME_START], capture_output=True, timeout=30)
+
+
+def yandex_open():
+    """Яндекс Браузер агента: открыт — оставить как есть, нет — открыть в фоне. False — на этом Mac его нет или не запустился."""
+    if not os.access(YANDEX_START, os.X_OK):
+        return False
+    if browser_info(YANDEX_PORT):
+        return True
+    try:
+        subprocess.run([YANDEX_START, "--fon"], capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        pass
+    ok = bool(browser_info(YANDEX_PORT))
+    if not ok:
+        log("Яндекс Браузер агента не запустился — работаю в Chrome агента")
+    return ok
 
 
 MODE_ASK = ("\n\nРЕЖИМ ЭТОЙ ЗАДАЧИ: «узнать». Никаких обязательств от имени владельца — не записывай, не покупай, не отправляй "
@@ -91,28 +141,31 @@ MODE_DO = ("\n\nРЕЖИМ ЭТОЙ ЗАДАЧИ: «выполнить». Вла
 
 
 def run_task(text, confirmed=False):
+    yandex = yandex_open()
     w = "/" + WORK   # правило с абсолютным путём пишется через «//»
     allowed = [f"Read({w}/**)", f"Edit({w}/**)", "Glob", "Grep", "WebSearch", "WebFetch", "Skill", "TodoWrite",
                *[f"mcp__chrome-agent__{t}" for t in CHROME_TOOLS],
+               *([f"mcp__yandex-agent__{t}" for t in CHROME_TOOLS] if yandex else []),
                f"Bash({CHROME_START} --fon)"]
-    denied = [f"Read({w}/04_Системные файлы/06_Доступы/**)", "mcp__chrome-agent__upload_file",
+    denied = [f"Read({w}/04_Системные файлы/06_Доступы/**)", "mcp__chrome-agent__upload_file", "mcp__yandex-agent__upload_file",
               # правила не трогает: вредный текст с сайта не должен закрепиться в них для всех агентов
               f"Edit({w}/04_Системные файлы/**)", f"Edit({w}/**/CLAUDE.md)", f"Edit({w}/CLAUDE.md)",
               f"Edit({w}/**/AGENTS.md)", f"Edit({w}/AGENTS.md)", f"Edit({w}/.машина.md)", f"Edit({w}/.stignore)",
               f"Edit({w}/.claude/**)", f"Edit({w}/.agents/**)"]
-    system = SYSTEM + (MODE_DO if confirmed else MODE_ASK)
+    system = SYSTEM + (SYSTEM_YANDEX if yandex else "") + (MODE_DO if confirmed else MODE_ASK)
     cmd = [claude_bin(), "-p", text, "--output-format", "json", "--append-system-prompt", system,
            "--permission-mode", "default", "--allowedTools", *allowed, "--disallowedTools", *denied]
     env = {k: v for k, v in os.environ.items() if k not in ("ROUTER_SECRETS",)}
     # «Не спать» запускает скрипт с коротким PATH — без Homebrew не находится npx для Chrome агента (MCP)
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-    chrome(True)
+    own_chrome = chrome_open()
     try:
         p = subprocess.run(cmd, cwd=WORK, env=env, capture_output=True, text=True, timeout=TASK_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, "Mac думал дольше 15 минут — остановил. Попробуйте разбить задачу."
     finally:
-        chrome(False)
+        if own_chrome:
+            chrome_close()
     try:
         out = json.loads(p.stdout)
     except Exception:

@@ -1308,7 +1308,7 @@ def mac_send(task, confirm=False, client="приложение"):
 def mac_result(task_id=""):
     tid = re.sub(r"[^a-z0-9]", "", (task_id or "").lower())[:12]
     st = _mac("/mac/status")
-    head = ("💻 Mac на связи" if st.get("online") else "💤 Mac не на связи (программа «Не спать» закрыта или Mac выключен)")
+    head = ("💻 Mac на связи" if st.get("online") else "💤 Mac не на связи (Mac выключен, без интернета или помощник не запущен)")
     r = _mac("/mac/task" + (f"?id={tid}" if tid else ""))
     items = r if isinstance(r, list) else ([r] if r.get("state") else [])
     if not items:
