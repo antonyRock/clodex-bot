@@ -17,7 +17,8 @@ Chrome агента запускает и закрывает сам этот с�
 Яндекс Браузер агента (2026-12-22) — если на этом Mac есть ~/bin/yandex_dlya_agenta.sh: отдельный профиль, порт 9223,
 окно в фоне. Остаётся открытым между задачами: сохраняются входы, пройденные проверки и вкладки («открой вторую ссылку»).
 
-Работает, только пока открыта программа «Не спать» (mac/ne_spat.applescript): закрыли её — скрипт выходит сам.
+На MacBook работает, только пока открыта программа «Не спать» (mac/ne_spat.applescript): закрыли её — скрипт выходит сам.
+На Mac mini — постоянная служба launchd ru.antonyrock.mac-agent, «Не спать» не нужна (always_on()).
 Обновляется сам (С-306, 2026-12-22): при старте и раз в 10 минут между задачами берёт с сервера выложенную версию этого файла
 (/api/mac/code, тот же ключ); другая и компилируется — копия старой в ~/Claude_кэш/бэкапы/mac_agent/, замена, перезапуск.
 На сервер код попадает только из GitHub main — деплоем владельца или его кнопкой «✅ Применить»; откат — «↩️ Откатить».
@@ -212,7 +213,15 @@ def update_self(hdr):
     os.execv(sys.executable, [sys.executable, me, *sys.argv[1:]])
 
 
+def always_on():
+    """Постоянная служба (Mac mini: LaunchAgent ru.antonyrock.mac-agent, 2026-12-21) работает без «Не спать».
+    launchd сам ставит XPC_SERVICE_NAME = имя службы; MAC_ALWAYS=1 — включить вручную."""
+    return os.environ.get("MAC_ALWAYS") == "1" or "mac-agent" in os.environ.get("XPC_SERVICE_NAME", "")
+
+
 def applet_alive():
+    if always_on():
+        return True
     return subprocess.run(["pgrep", "-f", APPLET], capture_output=True).returncode == 0
 
 
