@@ -17,7 +17,11 @@ Chrome агента запускает и закрывает сам этот с�
 Яндекс Браузер агента (2026-12-22) — если на этом Mac есть ~/bin/yandex_dlya_agenta.sh: отдельный профиль, порт 9223,
 окно в фоне. Остаётся открытым между задачами: сохраняются входы, пройденные проверки и вкладки («открой вторую ссылку»).
 
-Работает, только пока открыта программа «Не спать» (mac/ne_spat.applescript): закрыли её — скрипт выходит сам.
+На MacBook работает, только пока открыта программа «Не спать» (mac/ne_spat.applescript): закрыли её — скрипт выходит сам.
+На Mac mini — постоянная служба launchd ru.antonyrock.mac-agent, «Не спать» не нужна (always_on()).
+Обновляется сам (С-306, 2026-12-22): при старте и раз в 10 минут между задачами берёт с сервера выложенную версию этого файла
+(/api/mac/code, тот же ключ); другая и компилируется — копия старой в ~/Claude_кэш/бэкапы/mac_agent/, замена, перезапуск.
+На сервер код попадает только из GitHub main — деплоем владельца или его кнопкой «✅ Применить»; откат — «↩️ Откатить».
 Одна задача за раз; пока идёт задача, сервер считает Mac занятым, а не пропавшим.
 
 Настройки — переменные окружения (задаёт ~/bin/mac_agent_run.sh):
@@ -26,7 +30,7 @@ Chrome агента запускает и закрывает сам этот с�
   CLAUDE_AI      папка Claude_AI
 Проверка без сервера: mac_agent.py --local "текст задачи"
 """
-import glob, json, os, re, subprocess, sys, time, urllib.request
+import glob, hashlib, json, os, re, subprocess, sys, time, urllib.request
 
 RELAY = os.environ.get("MAC_RELAY", "").rstrip("/")
 SECRETS = os.path.expanduser(os.environ.get("ROUTER_SECRETS", ""))
@@ -175,7 +179,49 @@ def run_task(text, confirmed=False):
     return not out.get("is_error"), (out.get("result") or "").strip() or "Пустой ответ."
 
 
+UPDATE_EVERY = 10 * 60
+BACKUPS = f"{HOME}/Claude_кэш/бэкапы/mac_agent"
+
+
+def update_self(hdr):
+    """Сервер отдаёт другую версию этого файла — сохранить копию старой, заменить и перезапуститься (os.execv).
+    Ничего не вышло (нет связи, не компилируется) — работаем дальше на старой."""
+    me = os.path.abspath(__file__)
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(RELAY + "/code", headers=hdr), timeout=20)
+        d = json.loads(r.read())
+        body = d["body"].encode("utf-8")
+        if hashlib.sha256(body).hexdigest() != d["sha"]:
+            return log("обновление: хэш не сошёлся — пропускаю")
+        old = open(me, "rb").read()
+        if body == old:
+            return
+        compile(body, me, "exec")
+        if b"def loop(" not in body or b"def update_self(" not in body:   # без самообновления дальше не обновился бы
+            return log("обновление: в новой версии нет loop или update_self — пропускаю")
+    except Exception as e:
+        return log("обновление: не вышло —", repr(e)[:200])
+    os.makedirs(BACKUPS, exist_ok=True)
+    with open(os.path.join(BACKUPS, time.strftime("mac_agent-%Y-%m-%d_%H%M%S.py")), "wb") as f:
+        f.write(old)
+    tmp = me + ".new"
+    with open(tmp, "wb") as f:
+        f.write(body)
+    os.chmod(tmp, os.stat(me).st_mode)
+    os.replace(tmp, me)
+    log("обновился с сервера:", d["sha"][:12], "— перезапуск")
+    os.execv(sys.executable, [sys.executable, me, *sys.argv[1:]])
+
+
+def always_on():
+    """Постоянная служба (Mac mini: LaunchAgent ru.antonyrock.mac-agent, 2026-12-21) работает без «Не спать».
+    launchd сам ставит XPC_SERVICE_NAME = имя службы; MAC_ALWAYS=1 — включить вручную."""
+    return os.environ.get("MAC_ALWAYS") == "1" or "mac-agent" in os.environ.get("XPC_SERVICE_NAME", "")
+
+
 def applet_alive():
+    if always_on():
+        return True
     return subprocess.run(["pgrep", "-f", APPLET], capture_output=True).returncode == 0
 
 
@@ -186,10 +232,14 @@ def loop():
     hdr = {"X-Router-Key": k, "User-Agent": "mac-agent/1"}
     pause = 0
     log("старт, сервер:", RELAY)
+    checked = 0
     while True:
         if not applet_alive():
             log("программа «Не спать» закрыта — выхожу")
             return
+        if time.time() - checked > UPDATE_EVERY:   # между задачами: идущую задачу перезапуск не прервёт
+            checked = time.time()
+            update_self(hdr)
         try:
             r = urllib.request.urlopen(urllib.request.Request(RELAY + "/poll", headers=hdr), timeout=40)
             pause = 0

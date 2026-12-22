@@ -130,7 +130,7 @@ SYSTEM = (
     "Проверку задач и сборку пультов бот в любом случае запускает сам после твоего ответа, если ты менял файлы задач, реестр проектов "
     "или финансы (оплаты, подписки, календарь платежей); можешь запустить и сам, если нужен результат внутри ответа. "
     "Не откладывай из-за них задачу и не пиши, что пульт обновить нельзя. "
-    + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() + daylist.system_note() + topics.SYSTEM_NOTE +
+    + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() + daylist.system_note() + topics.SYSTEM_NOTE + selfdeploy.SYSTEM_NOTE +
     "Почта пользователя __GMAIL__: важные письма за последние дни лежат в "
     "__ПАПКА_АГЕНТА__/07_Важные письма/ГГГГ-ММ.md (отправитель, тема, суть, Message-ID, начало текста). "
     "Отправка писем из бота РАБОТАЕТ (Gmail SMTP, проверено __ДАТА_ПОПОЛНЕНИЯ__). Не говори, что инструмента для почты нет, "
@@ -729,6 +729,8 @@ def deliver(chat, text, engine):
     text = topics.RENAME_LINE.sub("", text)
     new_topics = topics.TOPIC_LINE.findall(text)
     text = topics.TOPIC_LINE.sub("", text).strip()
+    changes = re.findall(r"^SYSTEM_CHANGE:\s*([СC])-(\d+)\s*$", text, flags=re.M)   # правка системы кнопкой (selfdeploy.py)
+    text = re.sub(r"^SYSTEM_CHANGE:.*$\n?", "", text, flags=re.M).strip()
     sign_blocks = re.findall(r"SIGN_DOC\s*\n(.*?)\nEND_SIGN", text, flags=re.S)
     text = re.sub(r"SIGN_DOC\s*\n.*?\nEND_SIGN", "", text, flags=re.S).strip()
     chatlog(f"агент ({NAMES[engine]})", text + "".join(f"\n(файл: {p})" for p in paths))
@@ -762,6 +764,16 @@ def deliver(chat, text, engine):
         except Exception as e:
             log("shots error", repr(e))
             send(chat, f"⚠️ Снимок не получился: {e}")
+    for _, num in changes[:1]:   # карточка задачи с «🛠 Подготовить правку»; готовая правка в ветке — её кнопки тоже
+        tid = f"С-{num}"
+        try:
+            send_markup(chat, *deferred.card(tid, change=True))
+            ready = selfdeploy.offer(tid)
+            if ready:
+                send_markup(chat, *ready)
+        except Exception as e:
+            log("system change error", repr(e))
+            send(chat, f"⚠️ Не смог показать правку {tid}: {e}")
     for block in sign_blocks:
         sign_document(chat, block)
     for block in rem_del:
@@ -1275,19 +1287,14 @@ def deferred_button(chat, msg, parts):
     send(chat, note)
 
 
-def selfdeploy_report(rec, text, ok):
+def selfdeploy_report(rec, text, ok, kb=None):
     topics.set_cur(rec.get("thread"))
     chatlog("бот (выкладка кода)", text)
-    send(rec["chat"], text)
-    if ok and rec.get("msg"):   # выложено — кнопки под предложением больше не нужны
-        try:
-            api("editMessageReplyMarkup", {"chat_id": rec["chat"], "message_id": rec["msg"]}, timeout=10)
-        except Exception:
-            pass
+    send_markup(rec["chat"], text, kb) if kb else send(rec["chat"], text)
 
 
 def selfdeploy_button(chat, msg, data):
-    """Кнопки под кодом отложенной задачи: выложить (привязана к коммиту), показать изменения, отклонить."""
+    """Кнопки правки системы: применить (привязана к коммиту, 30 минут, одноразовая), показать изменения, отмена, откатить."""
     p = selfdeploy.parse(data)
     if not p:
         return send(chat, "Кнопка устарела.")
@@ -1296,16 +1303,29 @@ def selfdeploy_button(chat, msg, data):
         text, path = selfdeploy.diff_view(br, sha)
         send(chat, text, html=True)
         return send_file(chat, path) if path else None
-    chatlog("я", f"кнопка «{'Выложить' if act == 'go' else 'Отклонить'}» у ветки {br}, коммит {sha[:8]}")
+    names = {"go": "Применить", "no": "Отмена", "back": "Откатить"}
+    chatlog("я", f"кнопка «{names[act]}»" + (f" у ветки {br}" if br else "") + f", коммит {sha[:8]}")
+
+    def unbutton():   # одноразовая: убрать кнопки, чтобы не нажать второй раз
+        try:
+            api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id")}, timeout=10)
+        except Exception:
+            pass
     if act == "no":
         note = selfdeploy.reject(br, sha)
-        if note.startswith("✖️"):
-            try:
-                api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id")}, timeout=10)
-            except Exception:
-                pass
+        if note.startswith("❌"):
+            unbutton()
         return send(chat, note)
-    send(chat, selfdeploy.start(br, sha, {"chat": chat, "thread": topics.cur(), "msg": msg.get("message_id")}, selfdeploy_report))
+    unbutton()
+    rec = {"chat": chat, "thread": topics.cur(), "msg": msg.get("message_id")}
+    if act == "back":
+        return send(chat, selfdeploy.start("", sha, rec, selfdeploy_report, back=True))
+    if not selfdeploy.fresh(sha):   # кнопке больше 30 минут — показать описание заново, со свежими кнопками
+        again = selfdeploy.offer_branch(br)
+        send(chat, "⌛ Кнопкам больше 30 минут — не выкладывал." + (" Вот описание заново, проверьте и нажмите ещё раз." if again else
+                                                                   " Правки в ветке уже нет."))
+        return send_markup(chat, *again) if again else None
+    send(chat, selfdeploy.start(br, sha, rec, selfdeploy_report))
 
 
 def api_error(e):

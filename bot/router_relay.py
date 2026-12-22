@@ -25,10 +25,13 @@ Mac-помощник (2026-12-05, mac/mac_agent.py): задачи, которы�
   GET  /mac/done       — готовые ответы и запросы подтверждения, забираются один раз (изнутри, бот)
   GET  /mac/task?id=   — состояние и ответ задачи; без id — последние (изнутри, MCP Clodex)
   GET  /mac/status     — на связи ли Mac, что выполняет, сколько в очереди (изнутри)
+  GET  /api/mac/code   — текущий mac_agent.py из репозитория на сервере и его sha256 (снаружи, по ключу): Mac-помощник
+                         сам обновляется после выкладки (С-306, 2026-12-22). Код в репозиторий попадает только через
+                         GitHub main — деплоем владельца или его кнопкой «✅ Применить».
 Подтверждение кнопкой, а не словами в тексте (решение владельца 2026-12-05): слова «владелец подтвердил» может
 подделать вредное письмо, которое прочитала модель; кнопку в Telegram нажимает только человек.
 """
-import hmac, itertools, json, os, secrets, threading, time, urllib.parse
+import hashlib, hmac, itertools, json, os, secrets, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8097
@@ -41,6 +44,7 @@ ids = itertools.count(1)
 last_seen = 0.0
 MAC_BUSY_MAX = 20 * 60                       # задача на Mac дольше 20 мин — считаем, что он пропал
 CONFIRM_TTL = 30 * 60                         # кнопка «Выполнять» действует 30 мин
+MAC_CODE = os.environ.get("MAC_CODE", "/root/clodex-bot/mac/mac_agent.py")   # выложенная версия Mac-помощника
 mac = {"queue": [], "done": [], "running": None, "seen": 0.0,   # running: {"id", "text", "chat", "since"}
        "pending": {},                        # id → задача, ждущая кнопки (с одноразовым токеном)
        "tasks": {}}                          # id → {"state", "text", "src", "confirm", "answer", "ok", "t"} — последние 30
@@ -122,6 +126,14 @@ class H(BaseHTTPRequestHandler):
                 mac["running"] = {"id": t["id"], "text": t["text"], "chat": t["chat"], "since": time.time()}
                 mac_track(t["id"], state="выполняется")
                 return self.send(200, {"id": t["id"], "text": t["text"], "ts": t["ts"], "confirmed": bool(t.get("confirmed"))})
+        if self.path == "/mac/code":
+            if not self.keyed():
+                return self.send(403)
+            try:
+                raw = open(MAC_CODE, "rb").read()
+            except OSError:
+                return self.send(404)
+            return self.send(200, {"sha": hashlib.sha256(raw).hexdigest(), "body": raw.decode("utf-8")})
         if self.path == "/mac/done" and self.local():
             with cv:
                 out, mac["done"] = mac["done"], []
