@@ -1584,6 +1584,8 @@ def handle_callback(cb):
         return suggest_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data.startswith("ru:") and chat:
         return rules_undo_button(chat, cb.get("message") or {}, data[3:])
+    if data.startswith("sb:") and chat:
+        return ssb_button(chat, cb.get("message") or {}, data[3:])
     if data == "new" and chat:
         new_dialog(chat)
     elif data.startswith("md:") and chat:
@@ -1730,6 +1732,26 @@ def reminder_button(chat, msg, parts):
                                 "text": f"{msg.get('text', '')}\n\n{note}"[:4000]}, timeout=10)
     except Exception as e:
         log("reminder edit error", e)
+        send(chat, note)
+
+
+def ssb_button(chat, msg, action):
+    """Кнопки аудита ССБ (ssb_audit.py, понедельник): sb:run — запустить (тратит лимит, нажатие — команда владельца), sb:skip — нет.
+    Аудит идёт отдельным процессом 5–10 минут и сам присылает итог в этот чат; кнопки убираются, второй раз не нажать."""
+    if action == "run":
+        subprocess.Popen(["/usr/bin/python3", f"{BASE}/ssb_audit.py", "run", str(chat)], cwd=BASE,
+                         stdout=open(f"{BASE}/ssb_audit.log", "a"), stderr=subprocess.STDOUT, start_new_session=True)
+        note = "⏳ Аудит запущен — итог придёт сюда через 5–10 минут."
+    elif action == "skip":
+        note = "⏭ Аудит на этой неделе пропущен."
+    else:
+        return
+    chatlog("я", f"кнопка ССБ: {note}")
+    try:
+        api("editMessageText", {"chat_id": chat, "message_id": msg["message_id"],
+                                "text": f"{msg.get('text', '')}\n\n{note}"[:4000]}, timeout=10)
+    except Exception as e:
+        log("ssb edit error", e)
         send(chat, note)
 
 

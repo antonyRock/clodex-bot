@@ -431,6 +431,11 @@ if __name__ == "__main__":
             print("осмотры:", checkups.notify(TOKEN, CHAT))
         except Exception as e:
             print("checkups:", repr(e))
+        try:  # ССБ: в понедельник — кнопка «Запустить аудит правил»; сам аудит тратит лимит, поэтому только по кнопке (ssb_audit.py)
+            import ssb_audit
+            print("ССБ:", ssb_audit.notify(TOKEN, CHAT))
+        except Exception as e:
+            print("ssb:", repr(e))
     except Exception as e:
         traceback.print_exc()
         try:
