@@ -9,7 +9,7 @@ EnvironmentFile=/root/.config/claude-token
 LoadCredential=diktovka.token:/root/.config/diktovka.token
 StateDirectory=diktovka
 Environment=HOME=/var/lib/diktovka
-Environment=DIKTOVKA_CLAUDE=/root/.local/bin/claude
+Environment=DIKTOVKA_CLAUDE=/run/diktovka-code/claude
 ExecStart=/usr/bin/python3 /run/diktovka-code/diktovka.py
 # видит только себя, программу claude и папку словаря; база, доступы и бот — закрыты
 ProtectSystem=strict
@@ -19,7 +19,8 @@ PrivateDevices=yes
 NoNewPrivileges=yes
 TemporaryFileSystem=/Users:ro
 BindReadOnlyPaths=/root/tg-bot/diktovka.py:/run/diktovka-code/diktovka.py
-BindReadOnlyPaths=/root/.local/bin /root/.local/share/claude
+# сам файл программы: в /root службе хода нет (права 700)
+BindReadOnlyPaths=/root/.local/bin/claude:/run/diktovka-code/claude
 BindReadOnlyPaths="__WORKDIR__/03_Проекты/16_Голосовой помощник на Mac/04_Комплект TypeWhisper:/run/diktovka-slovar"
 MemoryMax=900M
 Restart=always
