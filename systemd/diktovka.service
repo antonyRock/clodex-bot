@@ -1,0 +1,28 @@
+[Unit]
+Description=Text commands for the Diktovka iPhone app (Claude subscription, owner only)
+After=network.target
+# без ключа службы не бывает: его создаёт человек
+ConditionPathExists=/root/.config/diktovka.token
+[Service]
+DynamicUser=yes
+EnvironmentFile=/root/.config/claude-token
+LoadCredential=diktovka.token:/root/.config/diktovka.token
+StateDirectory=diktovka
+Environment=HOME=/var/lib/diktovka
+Environment=DIKTOVKA_CLAUDE=/root/.local/bin/claude
+ExecStart=/usr/bin/python3 /run/diktovka-code/diktovka.py
+# видит только себя, программу claude и папку словаря; база, доступы и бот — закрыты
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+TemporaryFileSystem=/Users:ro
+BindReadOnlyPaths=/root/tg-bot/diktovka.py:/run/diktovka-code/diktovka.py
+BindReadOnlyPaths=/root/.local/bin /root/.local/share/claude
+BindReadOnlyPaths="__WORKDIR__/03_Проекты/16_Голосовой помощник на Mac/04_Комплект TypeWhisper:/run/diktovka-slovar"
+MemoryMax=900M
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
