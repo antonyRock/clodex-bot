@@ -145,7 +145,7 @@ def hosts():
             "mac": mac, "ip": h.get("ip") or "", "name": rname, "hostname": h.get("hostname") or "",
             "what": t[1], "whose": t[2], "online": bool(h.get("active")) and h.get("link") == "up",
             "denied": h.get("access") == "deny", "rate": sh.get("rx") or 0,
-            "wired": not h.get("ssid"), "self": (h.get("ip") == me),
+            "wired": not h.get("ssid"), "self": (h.get("ip") == me), "registered": bool(h.get("registered")),
         })
     return out
 
@@ -191,6 +191,32 @@ def resolve(q):
 
 def names(hs):
     return label(hs[0]) + (f" (адресов: {len(hs)} — кабель и Wi-Fi)" if len(hs) > 1 else "")
+
+
+def register(hs):
+    """Записать новые устройства в список известных: без этого роутер не принимает ни запрет, ни скорость
+    («host is unregistered»). Имя — в том же виде, что даёт сам роутер; hosts() хвост с датой отрезает."""
+    new = [h for h in hs if not h["registered"]]
+    if new:
+        stamp = time.strftime("%Y-%m-%d %H:%M")
+        name = lambda h: re.sub(r"[^\w.:-]", "_", h["name"] or h["hostname"] or h["mac"])[:32]
+        R.cli(*[f'known host "{name(h)} - Home network - {stamp}" {h["mac"]}' for h in new])
+
+
+def confirm(hs, ok, what):
+    """Перечитать роутер: команда принята — ещё не значит, что ограничение стоит."""
+    now = {h["mac"]: h for h in hosts()}
+    bad = [h["mac"] for h in hs if not (h["mac"] in now and ok(now[h["mac"]]))]
+    if bad:
+        raise RuntimeError(f"команда принята, но {what} не видно у {', '.join(bad)}")
+
+
+def private_note(hs):
+    """Частный адрес Wi-Fi (второй бит первого байта MAC): устройство его сменит — ограничение слетит."""
+    if any(int(h["mac"][:2], 16) & 2 for h in hs):
+        return ("\n⚠️ У устройства частный адрес Wi-Fi. Сменит адрес — ограничение перестанет действовать. Чтобы держалось, "
+                "выключите на нём «Частный адрес Wi-Fi» для домашней сети.")
+    return ""
 
 
 # ---------- таймеры ----------
@@ -292,6 +318,7 @@ def act_block(args):
     if any(h["self"] for h in hs):
         raise PermissionError("Это сам Mac, через который бот управляет роутером, — ему интернет не закрываю, иначе связь пропадёт.")
     until = parse_until(args[1:])
+    register(hs)
     R.cli(*[f"ip hotspot host {h['mac']} deny" for h in hs], "system configuration save")
     t = load_timers()
     for h in hs:
@@ -300,13 +327,17 @@ def act_block(args):
         else:
             t.pop(h["mac"], None)
     save_timers(t)
-    return f"🚫 Интернет закрыт: {names(hs)}" + (f" — до {hhmm(until)}, потом откроется сам." if until else " — до снятия.")
+    confirm(hs, lambda h: h["denied"], "запрета")
+    return (f"🚫 Интернет закрыт: {names(hs)}" + (f" — до {hhmm(until)}, потом откроется сам." if until else " — до снятия.")
+            + private_note(hs))
 
 
 def act_unblock(args):
     need(args, 1, "unblock <устройство>")
     hs = resolve(args[0])
-    R.cli(*[f"ip hotspot host {h['mac']} permit" for h in hs], "system configuration save")
+    known = [h for h in hs if h["registered"]]   # незарегистрированному интернет закрыт быть не может
+    if known:
+        R.cli(*[f"ip hotspot host {h['mac']} permit" for h in known], "system configuration save")
     t = load_timers()
     if any([t.pop(h["mac"], None) for h in hs]):
         save_timers(t)
@@ -321,8 +352,10 @@ def act_limit(args):
     mbit = float(args[1].replace(",", "."))
     if not 0.064 <= mbit <= 1000:
         raise ValueError("Скорость — от 0,064 до 1000 Мбит/с.")
+    register(hs)
     R.cli(*[f"ip traffic-shape host {h['mac']} rate {int(mbit * 1024)}" for h in hs], "system configuration save")
-    return f"🐢 Скорость ограничена до {mbit:g} Мбит/с: {names(hs)}"
+    confirm(hs, lambda h: h["rate"], "ограничения скорости")
+    return f"🐢 Скорость ограничена до {mbit:g} Мбит/с: {names(hs)}" + private_note(hs)
 
 
 def act_unlimit(args):
