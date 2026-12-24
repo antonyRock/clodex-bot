@@ -40,6 +40,10 @@ Claude — через сервер, без VPN (С-308, 2026-12-24): Anthropic �
 """
 import glob, hashlib, json, os, re, select, socket, ssl, subprocess, sys, threading, time, urllib.parse, urllib.request
 
+# Системный прокси не использовать: VPN на Mac (Shadowrocket) ставит его, пока включён, а urllib запоминает при первом
+# запросе — VPN выключили, и служба до перезапуска стучалась в пустоту «Connection refused» (С-308, 2026-12-24)
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+
 RELAY = os.environ.get("MAC_RELAY", "").rstrip("/")
 SECRETS = os.path.expanduser(os.environ.get("ROUTER_SECRETS", ""))
 WORK = os.path.expanduser(os.environ.get("CLAUDE_AI", "~/Yandex.Disk.localized/Claude_AI"))
