@@ -36,6 +36,10 @@
 """
 import csv, datetime, json, os, signal, subprocess, sys, time, urllib.request
 
+# Системный прокси не использовать (С-309, 2026-12-24): VPN на Mac (Shadowrocket) ставит его, пока включён, а urllib
+# запоминает — VPN выключили, и сообщения владельцу уходили бы в пустоту. Запасной агент наследует эту настройку.
+os.environ["no_proxy"] = "*"
+
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import router  # noqa: E402
