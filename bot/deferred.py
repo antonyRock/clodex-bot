@@ -30,7 +30,8 @@ LATIN = {"Л": "L", "Р": "R", "С": "S"}
 TOOLS = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "TodoWrite", "WebFetch", "WebSearch"]
 DENY = ["Bash(systemctl:*)", "Bash(reboot:*)", "Bash(shutdown:*)", "Bash(ssh:*)", "Bash(git push:*)",
         "Edit(//root/tg-bot/**)", "Edit(//root/clodex-mcp/**)", "Edit(//root/.config/**)", "Edit(//etc/**)",
-        "Read(//root/.config/**)", "Read(//root/.telegram-session/**)", "Read(//root/.ssh/**)"]
+        "Read(//root/.config/**)", "Read(//root/.telegram-session/**)", 
+        "Bash(/root/tg-reader/venv/bin/python /root/tg-reader/send_user.py:*)", "Read(//root/.ssh/**)"]
 _busy = threading.Lock()
 
 
