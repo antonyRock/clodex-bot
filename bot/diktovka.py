@@ -20,7 +20,7 @@ CLAUDE = os.environ.get("DIKTOVKA_CLAUDE", "claude")
 MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-6", "opus": "claude-opus-5-6"}      # выбор в настройках приложения
 EFFORTS = ("low", "medium", "high")
 USUAL = ("sonnet", "low")
-MAX_TEXT, MAX_PROMPT, MAX_BODY = 12_000, 2_000, 96 * 1024
+MAX_TEXT, MAX_PROMPT, MAX_BODY = 12_000, 6_000, 96 * 1024
 TIMEOUT, IDLE = 35, 600        # ждём ответ; сколько держим запущенный Claude без дела
 SYSTEM = ("Ты редактор и переводчик. В каждом сообщении КОМАНДА — что сделать, и ТЕКСТ — с чем. "
           "Верни только итоговый текст: без пояснений, вступлений, кавычек и вариантов. "
