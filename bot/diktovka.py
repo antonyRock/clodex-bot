@@ -4,13 +4,15 @@
 Слушает 127.0.0.1:8098, снаружи — nginx: https://<домен>/api/diktovka/… с заголовком «Authorization: Bearer <ключ>».
   POST /run    {"prompt": команда, "text": текст, "model": haiku | sonnet | opus, "effort": low | medium | high} → {"text": ответ}
   POST /warm   заранее запустить Claude, чтобы ответ пришёл быстрее
+  POST /diary  {"items": [диктовки и команды]} → в свой ящик; в дневник их переписывает diktovka_diary.py
   GET  /slovar общий словарь диктовки (slovar.json)
 
 Только для владельца: подписку Anthropic другим людям давать нельзя, им понадобится ключ API.
 Служба отделена от бота и базы (см. systemd/diktovka.service): видит один файл словаря, у Claude нет инструментов и файлов,
-тексты не сохраняются и в журнал не пишутся — только длина и время ответа.
+тексты команд не сохраняются и в журнал не пишутся — только длина и время ответа. Хранится лишь то, что телефон сам прислал
+в /diary: приложение делает это, только если владелец включил дневник.
 """
-import hmac, json, os, queue, subprocess, threading, time
+import hmac, json, math, os, queue, re, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("DIKTOVKA_PORT", "8098"))
@@ -21,6 +23,9 @@ MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-6", "opus": "c
 EFFORTS = ("low", "medium", "high")
 USUAL = ("sonnet", "low")
 MAX_TEXT, MAX_PROMPT, MAX_BODY = 12_000, 6_000, 96 * 1024
+BOX = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/diktovka"), "diary")      # ящик: разбирает diktovka_diary.py
+MAX_DIARY, MAX_ITEMS, MAX_BOX = 512 * 1024, 50, 2_000      # одна посылка; записей в ней; посылок, ждущих разбора
+FIELDS = {"text": 30_000, "raw": 30_000, "prompt": 300, "command": 200, "app": 120, "mark": 40}
 TIMEOUT, IDLE = 35, 600        # ждём ответ; сколько держим запущенный Claude без дела
 SYSTEM = ("Ты редактор и переводчик. В каждом сообщении КОМАНДА — что сделать, и ТЕКСТ — с чем. "
           "Верни только итоговый текст: без пояснений, вступлений, кавычек и вариантов. "
@@ -129,6 +134,38 @@ def run(prompt, text, kind=USUAL):
         busy.release()
 
 
+def diary(items):
+    """Проверить записи телефона и положить одной посылкой. Файл появляется в ящике сразу целиком."""
+    if not isinstance(items, list) or not 0 < len(items) <= MAX_ITEMS:
+        raise ValueError
+    out = []
+    for i in items:
+        at = i["at"]
+        if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", i["id"]) or i["kind"] not in ("dict", "edit") or isinstance(at, bool) \
+                or not isinstance(at, (int, float)) or not math.isfinite(at) or not 1.7e9 < at < time.time() + 86_400:
+            raise ValueError
+        d = {k: i.get(k) or "" for k in FIELDS}
+        if any(not isinstance(v, str) or len(v) > FIELDS[k] for k, v in d.items()) or not d["text"].strip():
+            raise ValueError
+        out.append({"id": i["id"], "at": at, "kind": i["kind"], "sure": i.get("sure") is True, "got": time.time(), **d})
+    os.makedirs(BOX, exist_ok=True)
+    if len(os.listdir(BOX)) >= MAX_BOX:
+        raise OSError("ящик полон")
+    name = f"{time.time_ns()}-{threading.get_ident()}.json"
+    tmp = os.path.join(os.path.dirname(BOX), "." + name)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(tmp, os.path.join(BOX, name))
+    except OSError:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    return len(out)
+
+
 def key():
     try:
         return open(KEY_FILE).read().strip()
@@ -172,14 +209,24 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return
-        if self.path not in ("/run", "/warm"):
+        if self.path not in ("/run", "/warm", "/diary"):
             return self.reply(404, {"error": "Нет такого адреса"})
         try:
             size = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             size = 0
-        if self.path == "/run" and size <= 0 or not 0 <= size <= MAX_BODY:
+        if self.path != "/warm" and size <= 0 or not 0 <= size <= (MAX_DIARY if self.path == "/diary" else MAX_BODY):
             return self.reply(413, {"error": "Слишком длинный текст"})
+        if self.path == "/diary":
+            try:
+                n = diary(json.loads(self.rfile.read(size))["items"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return self.reply(400, {"error": "Непонятная запись"})
+            except OSError as e:
+                print(f"дневник: не записано, {e.strerror or e}", flush=True)
+                return self.reply(503, {"error": "Дневник сейчас не пишется"})
+            print(f"дневник: принято {n}", flush=True)
+            return self.reply(200, {"ok": True})
         try:
             d = json.loads(self.rfile.read(size) or b"{}")
             kind = (d.get("model", USUAL[0]), d.get("effort", USUAL[1]))

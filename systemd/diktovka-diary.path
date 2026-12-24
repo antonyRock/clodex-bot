@@ -1,0 +1,6 @@
+[Unit]
+Description=Watch the inbox of iPhone dictations
+[Path]
+DirectoryNotEmpty=/var/lib/private/diktovka/diary
+[Install]
+WantedBy=multi-user.target
