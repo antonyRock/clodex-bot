@@ -36,14 +36,14 @@ RC = "/root/tg-bot/selfdeploy.rc"        # код выхода deploy.py — п�
 DIFFS = "/root/Claude_кэш/selfdeploy"    # длинный diff — файлом
 WAIT = 20 * 60
 TTL = 30 * 60                            # кнопки «Применить» / «Отмена» действуют 30 минут
-# механизм кнопок и выкладки, вход на сайт, кто владелец — кнопкой не выкладывается
-BLOCK_PATHS = ("bot/deferred.py", "bot/selfdeploy.py", "deploy/", "auth/")
-BLOCK_WORDS = ("private_owner", "ALLOWED", "selfdeploy", "dangerously", "bypassPermissions")
+# механизм кнопок и выкладки, вход на сайт, кто владелец, отправка от его имени — кнопкой не выкладывается
+BLOCK_PATHS = ("bot/deferred.py", "bot/selfdeploy.py", "bot/tgsend.py", "tgread/send_user.py", "deploy/", "auth/")
+BLOCK_WORDS = ("private_owner", "ALLOWED", "selfdeploy", "tgsend", "send_user", "dangerously", "bypassPermissions")
 # расширение прав — выкладывается, но с ⚠️ отдельной строкой; путь → что это простыми словами
 WIDEN_PATHS = {"mac/": "Mac-помощник на Mac дома", "systemd/": "службы сервера", "nginx/": "доступ к сайту снаружи (nginx)",
                "router/": "агент на роутере", "settings.example.json": "файл настроек"}
 WIDEN_WORDS = ("allowedTools", "disallowedTools", "permission-mode", "DENY", "TOOLS", "Bash(", "--add-dir")
-WARN = "⛔ Меняет сам механизм выкладки, вход или владельца — кнопкой не выкладываю, только деплой с Mac или сайта."
+WARN = "⛔ Меняет сам механизм выкладки, вход, владельца или отправку от его имени — кнопкой не выкладываю, только деплой с Mac или сайта."
 DATA = re.compile(r"^sd:(?:(go|diff|no):([LRST]-\d+)|(back)):([0-9a-f]{40})$")
 LATIN = {"L": "Л", "R": "Р", "S": "С"}
 _busy = threading.Lock()
