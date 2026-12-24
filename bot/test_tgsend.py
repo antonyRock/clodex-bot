@@ -81,6 +81,8 @@ eq(asks, [{"action": "send", "To": "Рустам", "File": "/a b.pdf", "text": "
 eq(tgsend.extract("обычный ответ про TG_DRAFT")[1], [], "упоминание — не блок")
 eq([a["action"] for a in tgsend.extract("TG_SCHEDULED: *\nTG_MOVE\nTo: А\nMatch: б\nAt: в\nEND_TG_MOVE")[1]], ["move", "list"], "остальные блоки")
 
+eq([bool(tgsend.hint(x)) for x in ("Напиши Рустаму привет", "что запланировано Рустаму", "какая погода")], [True, True, False], "инструкция рядом с просьбой")
+
 # --- карточка: всё видно, без кнопки ничего не ушло
 c = cards(draft(text="Привет!\nКак дела?"))[0]
 eq("Кому: Рустам · @rustam_test · человек" in c["text"] and "сразу после нажатия" in c["text"], True, "кому и когда")
