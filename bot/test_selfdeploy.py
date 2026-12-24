@@ -10,7 +10,8 @@ tmp = tempfile.mkdtemp()
 for k, v in {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}.items():
     os.environ[k] = v
-sd.FILE, sd.LOG, sd.RC, sd.DIFFS, sd.TREES = (f"{tmp}/sd.json", f"{tmp}/sd.log", f"{tmp}/sd.rc", f"{tmp}/diffs", f"{tmp}/runner")
+sd.FILE, sd.LOG, sd.RC, sd.DIFFS, sd.TREES, sd.OFFERS = (f"{tmp}/sd.json", f"{tmp}/sd.log", f"{tmp}/sd.rc", f"{tmp}/diffs",
+                                                    f"{tmp}/runner", f"{tmp}/offers.json")
 deferred.FILE = f"{tmp}/deferred.json"
 ok = 0
 
@@ -40,15 +41,18 @@ D = lambda *lines: "diff --git a/bot/x.py b/bot/x.py\n--- a/bot/x.py\n+++ b/bot/
 eq(sd.guard(["bot/x.py", "night/y.py"], D(" a", "+b = 1", "-c = 2")), [], "обычная правка — можно")
 eq(sd.guard(["bot/deferred.py"], ""), ["bot/deferred.py"], "механизм задач")
 eq(sd.guard(["bot/selfdeploy.py", "deploy/render.py", "systemd/tg-bot.service", "auth/a.py", "nginx/brain.conf",
-             "settings.example.json"], "")[-1], "settings.example.json", "все защищённые пути")
-eq(len(sd.guard(["deploy/deploy.py", "systemd/x", "auth/a", "nginx/b", "settings.example.json", "bot/selfdeploy.py"], "")), 6, "каждый путь")
+             "settings.example.json"], ""), ["bot/selfdeploy.py", "deploy/render.py", "auth/a.py"], "запрет — только механизм и вход")
+eq(sd.check(["systemd/x", "nginx/b", "mac/mac_agent.py", "settings.example.json"], "")[1],
+   ["Mac-помощник на Mac дома", "службы сервера", "доступ к сайту снаружи (nginx)", "файл настроек"], "расширение прав по путям")
+eq(sd.check(["mac/mac_agent.py"], "diff --git a/mac/mac_agent.py b/mac/mac_agent.py\n@@ -1 +1 @@\n+               \"Bash(sw_vers*)\","),
+   ([], ["Mac-помощник на Mac дома", "списки разрешённых команд и инструментов агентов"]), "С-305: команды Mac-помощника — можно, с ⚠️")
 eq(sd.guard(["bot/bot.py"], D("+    if not private_owner(chat, uid):")), ["«private_owner» в изменённых строках"], "добавленная строка")
 eq(sd.guard(["bot/bot.py"], D("-    if not private_owner(chat, uid):")), ["«private_owner» в изменённых строках"], "удалённая проверка")
 eq(sd.guard(["bot/bot.py"], D("     if not private_owner(chat, uid):", "+x = 1")), [], "слово в неизменённой строке не в счёт")
 eq(sd.guard(["bot/bot.py"], D('+ALLOWED.add(1)', '+cmd += ["--permission-mode", "bypassPermissions"]')),
-   ["«permission-mode» в изменённых строках", "«ALLOWED» в изменённых строках", "«bypassPermissions» в изменённых строках"], "несколько слов")
-eq(sd.guard(["night/run.sh"], "diff --git a/night/run.sh b/night/run.sh\n@@ -1 +1 @@\n+claude --allowedTools Bash"),
-   ["«allowedTools» в изменённых строках"], "слова — в любом файле")
+   ["«ALLOWED» в изменённых строках", "«bypassPermissions» в изменённых строках"], "несколько слов")
+eq(sd.check(["night/run.sh"], "diff --git a/night/run.sh b/night/run.sh\n@@ -1 +1 @@\n+claude --allowedTools Bash"),
+   ([], ["списки разрешённых команд и инструментов агентов"]), "слова — в любом файле")
 eq(sd.guard(["bot/x.py"], "diff --git a/bot/x.py b/bot/x.py\n--- a/DENY\n+++ b/DENY\n@@ -1 +1 @@\n+a"), [], "заголовки diff не в счёт")
 
 # --- кнопки: разбор callback_data
@@ -60,6 +64,12 @@ eq(sd.parse(f"sd:rm:S-237:{S}"), None, "неизвестное действие"
 eq(sd.parse(f"sd:go:../main:{S}"), None, "чужая ветка")
 eq(sd.parse(f"sd:go:S-237:{S}x"), None, "лишнее в конце")
 eq(sd.parse(None), None, "пусто")
+eq(sd.parse(sd.data("back", "", S)), ("back", "", S), "откат — без ветки")
+eq(sd.parse(f"sd:back:S-1:{S}"), None, "у отката ветки нет")
+eq(sd.task_id("task/S-305"), "С-305", "номер задачи кириллицей")
+sd.shown(S, now=1000)
+eq((sd.fresh(S, now=1000 + 29 * 60), sd.fresh(S, now=1000 + 31 * 60), sd.fresh("0" * 40, now=1000)), (True, False, False),
+   "кнопки — 30 минут")
 eq(deferred.branch("С-237"), "task/S-237", "ветка задачи — латиницей")
 
 # --- временный «GitHub» и репозиторий сервера
@@ -92,20 +102,26 @@ eq(sd.same("task/S-1", s1, repo), True, "ветка на показанном к
 eq(sd.same("task/S-9", s1, repo), False, "ветки нет")
 eq(sd.same("task/S-1", "", repo), False, "пустой хэш")
 sh("git", "checkout", "-q", "task/S-1", cwd=repo)
-s1b = put(repo, "bot/a.py", "A = 3\n")
+s1b = put(repo, "bot/a.py", "A = 3\n", "Бот отвечает быстрее\n\nЗачем: меньше ждать")
 sh("git", "checkout", "-q", "main", cwd=repo)
 eq(sd.same("task/S-1", s1, repo), False, "после показа появился коммит")
 eq(sd.publish("task/S-1", s1, repo, server=False)[0], "", "старый хэш — не выкладываем")
 
 # предложение после задачи
 text, kb = sd.offer("С-1", repo)
-eq(("bot/a.py" in text, s1b[:8] in text), (True, True), "список файлов и коммит")
-eq(kb["inline_keyboard"][0][0]["callback_data"], f"sd:go:S-1:{s1b}", "кнопка «Выложить» привязана к коммиту")
+eq(("bot/a.py" in text, s1b[:8] in text, "- правка\n- Бот отвечает быстрее\n  Зачем: меньше ждать" in text, "⚠️" in text),
+   (True, True, True, False), "файлы, коммит и что меняется словами агента")
+eq((kb["inline_keyboard"][0][0]["text"], sd.fresh(s1b)), ("✅ Применить", True), "кнопка и время показа")
+eq(kb["inline_keyboard"][0][0]["callback_data"], f"sd:go:S-1:{s1b}", "кнопка «Применить» привязана к коммиту")
 eq(sd.offer("С-404", repo), None, "ветки нет — предлагать нечего")
 s2 = task("task/S-2", {"deploy/deploy.py": "x = 1\n"})
 text, kb = sd.offer("С-2", repo)
-eq((sd.WARN in text, [b["text"] for r in kb["inline_keyboard"] for b in r]), (True, ["🔍 Показать изменения", "✖️ Отклонить"]),
-   "механизм выкладки — без кнопки «Выложить»")
+eq((sd.WARN in text, [b["text"] for r in kb["inline_keyboard"] for b in r]), (True, ["🔍 Показать изменения", "❌ Отмена"]),
+   "механизм выкладки — без кнопки «Применить»")
+s2m = task("task/S-22", {"mac/mac_agent.py": "allowed = ['Bash(sw_vers*)']\n"})
+text, kb = sd.offer("С-22", repo)
+eq(("⚠️ Расширяет права: Mac-помощник на Mac дома" in text, kb["inline_keyboard"][0][0]["text"]), (True, "✅ Применить"),
+   "расширение прав — с ⚠️, но кнопка есть")
 eq(sd.publish("task/S-2", s2, repo, server=False)[1].startswith(sd.WARN), True, "и выложить в обход нельзя")
 eq(origin_main() == sh("git", "rev-parse", "main", cwd=repo), True, "GitHub не тронут")
 
@@ -118,7 +134,7 @@ eq((len(t) < 3500, os.path.exists(path or "")), (True, True), "длинный �
 
 # выложить: перемотка
 new, err = sd.publish("task/S-1", s1b, repo, server=False)
-eq((err, new, origin_main()), ("", s1b, s1b), "main перемотан на коммит задачи")
+eq((err, new, origin_main(), sh("git", "rev-parse", "main^2", cwd=origin)), ("", new, new, s1b), "всегда коммит слияния")
 sh("git", "pull", "-q", "--ff-only", cwd=repo)   # как deploy.py
 eq(sh("git", "worktree", "list", cwd=repo).count("\n"), 0, "временная рабочая копия убрана")
 
@@ -145,7 +161,7 @@ sh("git", "checkout", "--", "bot/a.py", cwd=repo)
 os.makedirs(sd.TREES, exist_ok=True)
 sh("git", "worktree", "add", "-q", sd.tree_of("task/S-6"), "task/S-6", cwd=repo)
 eq(sd.reject("task/S-6", S, repo).startswith("В ветке появились"), True, "чужой хэш — не удаляем")
-eq(sd.reject("task/S-6", s6, repo).startswith("✖️"), True, "отклонил")
+eq(sd.reject("task/S-6", s6, repo).startswith("❌"), True, "отклонил")
 eq((sd.head("task/S-6", repo), os.path.isdir(sd.tree_of("task/S-6"))), ("", False), "ветка и рабочая копия удалены")
 eq(sd.reject("task/S-6", s6, repo).startswith("Этой ветки уже нет"), True, "второе нажатие")
 
@@ -170,8 +186,24 @@ for _ in range(100):
         break
     time.sleep(0.1)
 eq([g[2] for g in got], [False, True], "сначала «запустил деплой», потом итог")
-eq((got[1][1], os.path.exists(sd.FILE), sd.head("task/S-8", repo)), ("✅ Выложено. Готово: abc. tg-bot — active.", False, ""),
-   "итог, запись выкладки убрана, ветка удалена")
+eq((got[1][1].startswith("✅ Выложено. Готово: abc. tg-bot — active."), "↩️ Откатить" in got[1][1], os.path.exists(sd.FILE),
+    sd.head("task/S-8", repo)), (True, True, False, ""), "итог, запись выкладки убрана, ветка удалена")
+m8 = origin_main()
+eq(got[1][3]["inline_keyboard"][0][0]["callback_data"], f"sd:back:{m8}", "под итогом — «Откатить» к коммиту слияния")
+sh("git", "pull", "-q", "--ff-only", cwd=repo)
+
+# откатить: revert коммита слияния, деплой, итог без новой кнопки
+eq(sd.revert(s1b, repo, server=False)[1], "это не выкладка кнопкой — откатывать так не буду", "обычный коммит не откатываем")
+got.clear()
+eq(sd.start("", m8, {"chat": 1}, lambda *a: got.append(a), repo, server=False, run=fake_deploy, back=True).startswith("⏳"), True, "откат")
+for _ in range(100):
+    if len(got) >= 2:
+        break
+    time.sleep(0.1)
+sh("git", "pull", "-q", "--ff-only", cwd=repo)
+eq((os.path.exists(f"{repo}/bot/e.py"), got[1][1].startswith("↩️ Откатил"), got[1][3], sd.head("task/S-8", repo)),
+   (False, True, None, ""), "файл выкладки убран, итог отката без кнопки")
+eq(sd.revert(m8, repo, server=False)[1], "эту выкладку уже откатили", "второй откат")
 eq(sd.start("task/S-8", s8, {"chat": 1}, lambda *a: got.append(a), repo, server=False).startswith("Ветка изменилась"), True, "повторное нажатие")
 eq(sd.result(2, "СТОП: эти файлы правили на сервере\n /x")[1], False, "деплой упал")
 

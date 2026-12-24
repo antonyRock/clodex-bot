@@ -147,6 +147,15 @@ def main():
     if any(rel.endswith(("doctor_stats.py", "doctor-stats.service")) for rel, _ in changes):
         run("systemctl", "enable", "doctor-stats")
         run("systemctl", "restart", "doctor-stats")
+    if any(rel.endswith(("bot/diktovka.py", "diktovka.service")) for rel, _ in changes):
+        if os.path.exists("/root/.config/diktovka.token"):    # команды для «Диктовки Антон» на iPhone
+            run("systemctl", "enable", "diktovka")
+            run("systemctl", "restart", "diktovka")
+        else:
+            print("Диктовка: нет /root/.config/diktovka.token — служба diktovka не запущена (ждёт ключа).")
+    if any(rel.endswith("diktovka-diary.path") for rel, _ in changes) and os.path.exists("/root/.config/diktovka.token"):
+        run("systemctl", "enable", "diktovka-diary.path")    # дневник диктовок с iPhone
+        run("systemctl", "restart", "diktovka-diary.path")
     if any(rel.endswith(("vpn_stats.py", "vpn-stats.timer", "vpn-stats.service")) for rel, _ in changes) \
             and os.path.exists("/usr/local/bin/xray"):
         run("systemctl", "enable", "--now", "vpn-stats.timer")   # статистика VPN — только если стоит Xray

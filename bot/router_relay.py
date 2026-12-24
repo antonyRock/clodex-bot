@@ -25,10 +25,18 @@ Mac-помощник (2026-12-05, mac/mac_agent.py): задачи, которы�
   GET  /mac/done       — готовые ответы и запросы подтверждения, забираются один раз (изнутри, бот)
   GET  /mac/task?id=   — состояние и ответ задачи; без id — последние (изнутри, MCP Clodex)
   GET  /mac/status     — на связи ли Mac, что выполняет, сколько в очереди (изнутри)
+  GET  /api/mac/code   — текущий mac_agent.py из репозитория на сервере и его sha256 (снаружи, по ключу): Mac-помощник
+                         сам обновляется после выкладки (С-306, 2026-12-22). Код в репозиторий попадает только через
+                         GitHub main — деплоем владельца или его кнопкой «✅ Применить».
+  GET  /api/mac/tunnel — Claude на Mac-помощнике ходит к Anthropic через сервер (С-308, 2026-12-24; снаружи, по ключу):
+                         Anthropic не пускает российский адрес (403 region not allowed), а VPN на Mac mini после
+                         перезагрузки сам не включается. Заголовки X-Tunnel-Host и X-Tunnel-Port, ответ 101 — дальше
+                         сырой поток TLS между Claude на Mac и Anthropic (сервер шифрованное не читает).
+                         Пускает только к адресам Anthropic (TUNNEL_HOSTS) и только на порт 443: это не открытый прокси.
 Подтверждение кнопкой, а не словами в тексте (решение владельца 2026-12-05): слова «владелец подтвердил» может
 подделать вредное письмо, которое прочитала модель; кнопку в Telegram нажимает только человек.
 """
-import hmac, itertools, json, os, secrets, threading, time, urllib.parse
+import hashlib, hmac, ipaddress, itertools, json, os, secrets, select, socket, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8097
@@ -41,9 +49,56 @@ ids = itertools.count(1)
 last_seen = 0.0
 MAC_BUSY_MAX = 20 * 60                       # задача на Mac дольше 20 мин — считаем, что он пропал
 CONFIRM_TTL = 30 * 60                         # кнопка «Выполнять» действует 30 мин
+MAC_CODE = os.environ.get("MAC_CODE", "/root/clodex-bot/mac/mac_agent.py")   # выложенная версия Mac-помощника
 mac = {"queue": [], "done": [], "running": None, "seen": 0.0,   # running: {"id", "text", "chat", "since"}
        "pending": {},                        # id → задача, ждущая кнопки (с одноразовым токеном)
        "tasks": {}}                          # id → {"state", "text", "src", "confirm", "answer", "ok", "t"} — последние 30
+
+
+TUNNEL_HOSTS = ("anthropic.com", "claude.ai", "claude.com")   # и их поддомены: API, вход и обновление входа Claude Code
+TUNNEL_MAX, TUNNEL_IDLE = 32, 10 * 60          # одновременных туннелей; тишина дольше 10 мин — закрыть
+tunnels = threading.BoundedSemaphore(TUNNEL_MAX)
+
+
+def tunnel_allowed(host, port):
+    host = (host or "").lower().rstrip(".")
+    return port == 443 and any(host == d or host.endswith("." + d) for d in TUNNEL_HOSTS)
+
+
+def tunnel_connect(host, port):
+    """Соединение с адресом Anthropic; только публичные IP (не внутренние адреса сервера)."""
+    err = None
+    for fam, typ, proto, _, addr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        if not ipaddress.ip_address(addr[0]).is_global:
+            continue
+        try:
+            s = socket.socket(fam, typ, proto)
+            s.settimeout(15)
+            s.connect(addr)
+            return s
+        except OSError as e:
+            err = e
+            s.close()
+    raise err or OSError("нет публичного адреса")
+
+
+def pump(a, b, idle=TUNNEL_IDLE):
+    """Гонять байты в обе стороны, пока одна не закроет или не замолчит на idle секунд."""
+    pair = {a: b, b: a}
+    for s in pair:
+        s.settimeout(60)
+    try:
+        while True:
+            ready, _, _ = select.select(list(pair), [], [], idle)
+            if not ready:
+                return
+            for s in ready:
+                data = s.recv(65536)
+                if not data:
+                    return
+                pair[s].sendall(data)
+    except OSError:
+        return
 
 
 def mac_track(cid, **kw):
@@ -94,6 +149,31 @@ class H(BaseHTTPRequestHandler):
         # снаружи сюда приходят только /poll и /result (так настроен nginx); прочее — только с самого сервера
         return self.client_address[0] == "127.0.0.1" and "X-Forwarded-For" not in self.headers
 
+    def tunnel(self):
+        """Claude на Mac → сервер → Anthropic. Ответ 101, потом сырой поток в обе стороны (С-308)."""
+        if not self.keyed():
+            return self.send(403)
+        host = self.headers.get("X-Tunnel-Host", "")
+        try:
+            port = int(self.headers.get("X-Tunnel-Port") or 443)
+        except ValueError:
+            port = 0
+        if not tunnel_allowed(host, port):
+            return self.send(403, {"ok": False, "text": "Через сервер — только адреса Anthropic, порт 443."})
+        if not tunnels.acquire(blocking=False):
+            return self.send(429, {"ok": False, "text": "Слишком много соединений сразу."})
+        try:
+            try:
+                up = tunnel_connect(host, port)
+            except OSError as e:
+                return self.send(502, {"ok": False, "text": f"Сервер не достучался до {host}: {e}"})
+            self.close_connection = True
+            with up:
+                self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: clodex-tunnel\r\nConnection: Upgrade\r\n\r\n")
+                pump(self.connection, up)
+        finally:
+            tunnels.release()
+
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
         if n > MAX_BODY:
@@ -122,6 +202,16 @@ class H(BaseHTTPRequestHandler):
                 mac["running"] = {"id": t["id"], "text": t["text"], "chat": t["chat"], "since": time.time()}
                 mac_track(t["id"], state="выполняется")
                 return self.send(200, {"id": t["id"], "text": t["text"], "ts": t["ts"], "confirmed": bool(t.get("confirmed"))})
+        if self.path == "/mac/code":
+            if not self.keyed():
+                return self.send(403)
+            try:
+                raw = open(MAC_CODE, "rb").read()
+            except OSError:
+                return self.send(404)
+            return self.send(200, {"sha": hashlib.sha256(raw).hexdigest(), "body": raw.decode("utf-8")})
+        if self.path == "/mac/tunnel":
+            return self.tunnel()
         if self.path == "/mac/done" and self.local():
             with cv:
                 out, mac["done"] = mac["done"], []
