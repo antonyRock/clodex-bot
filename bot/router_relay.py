@@ -191,8 +191,8 @@ class H(BaseHTTPRequestHandler):
             with cv:
                 if not mac_online():
                     ago = time.strftime("в %H:%M %d.%m", time.localtime(mac["seen"])) if mac["seen"] else "ни разу с запуска службы"
-                    return self.send(503, {"ok": False, "text": f"Mac не на связи (последний раз {ago}): программа «Не спать» "
-                                           "закрыта или Mac выключен. Задачу не отправил."})
+                    return self.send(503, {"ok": False, "text": f"Mac mini не на связи (последний раз {ago}): выключен, без интернета "
+                                           "или остановлен Mac-помощник. Задачу не отправил."})
                 cid = "m" + str(next(ids))
                 item = {"id": cid, "text": text, "ts": time.time(), "chat": str(r.get("chat") or ""), "confirmed": False}
                 src = str(r.get("src") or "бот")[:40]
