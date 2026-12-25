@@ -1,10 +1,31 @@
 #!/usr/bin/env python3
-"""Проверки дневника диктовок с iPhone: приём (diktovka.py) и запись в файл (diktovka_diary.py). Запуск: python3 bot/test_diktovka.py"""
+"""Проверки службы «Диктовки Антон»: дневник (приём — diktovka.py, запись в файл — diktovka_diary.py) и выбор ИИ. Запуск: python3 bot/test_diktovka.py"""
 import http.client, json, os, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 
 T = tempfile.mkdtemp()
 os.environ.update(CREDENTIALS_DIRECTORY=T, STATE_DIRECTORY=T, DIKTOVKA_SLOVAR=T + "/slovar.json", DIARY_BOX=T + "/diary", DIARY_OUT=T, DIARY_OWNER="Ивана")
 open(T + "/diktovka.token", "w").write("k" * 20)
+# Подставные программы: отвечают по тем же правилам, что настоящие claude и codex.
+FAKE = """#!%s
+import json, os, sys
+if "app-server" in sys.argv:
+    assert sys.argv[sys.argv.index("shell_tool") - 1] == "--disable" and os.environ["CODEX_HOME"].endswith("/codex") and "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ
+    say = lambda d: print(json.dumps(d), flush=True)
+    for l in sys.stdin:
+        d = json.loads(l); m = d["method"]
+        if m == "thread/start":
+            model = d["params"]["model"]; say({"id": d["id"], "result": {"thread": {"id": "t"}}})
+        if m == "turn/start":
+            t = d["params"]["input"][0]["text"]; bad = "ЛИМИТ" in t
+            if "ФАЙЛ" in t: say({"method": "item/completed", "params": {"item": {"type": "commandExecution"}}})
+            if "СПРОСИ" in t: say({"id": 90, "method": "item/commandExecution/requestApproval", "params": {}})
+            say({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": " " + model + " " + d["params"]["effort"] + " "}}})
+            say({"method": "turn/completed", "params": {"turn": {"status": "failed" if bad else "completed", "error": {"message": "You've hit your usage limit."} if bad else None}}})
+else:
+    sys.stdin.readline(); print(json.dumps({"type": "result", "result": sys.argv[sys.argv.index("--model") + 1]}), flush=True)
+""" % sys.executable
+open(T + "/fake", "w").write(FAKE); os.chmod(T + "/fake", 0o755)
+os.environ.update(DIKTOVKA_CLAUDE=T + "/fake", DIKTOVKA_CODEX=T + "/fake", HOME=T, CLAUDE_CODE_OAUTH_TOKEN="x")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import diktovka as D, diktovka_diary as W
 
@@ -21,6 +42,15 @@ def post(items, key="k" * 20, path="/diary"):
         return e.code
 
 
+def ask(model=None, text="Привет", path="/run", method="POST"):
+    b = json.dumps({"prompt": "Переведи", "text": text, "effort": "low", **({"model": model} if model else {})}).encode() if method == "POST" else None
+    r = urllib.request.Request(f"http://127.0.0.1:{srv.server_port}{path}", data=b, headers={"Authorization": "Bearer " + "k" * 20}, method=method)
+    try:
+        return json.loads(urllib.request.urlopen(r, timeout=20).read())
+    except urllib.error.HTTPError as e:
+        return json.loads(e.read())
+
+
 def item(n, **k):
     return {"id": f"item-{n:08}", "at": NOW, "kind": "dict", "app": "com.tencent.xin", "sure": True, "text": "Привет", "raw": "Привет", **k}
 
@@ -35,6 +65,31 @@ def edit(n, name, src, out="x", prompt=""):
 
 
 class Test(unittest.TestCase):
+    def test_choice(self):
+        login = T + "/codex/auth.json"
+        self.assertEqual(ask(path="/ai", method="GET"), {"claude": True, "chatgpt": False})
+        self.assertEqual(ask("sol"), {"error": "ChatGPT на сервере ещё не подключён"})
+        self.assertEqual(ask(), {"text": "claude-sonnet-5-6"})
+        os.makedirs(os.path.dirname(login), exist_ok=True); open(login, "w").write("{}")
+        self.assertEqual(ask(path="/ai", method="GET"), {"claude": True, "chatgpt": True})
+        for m, full in (("luna", "gpt-6-luna low"), ("sol", "gpt-6.2-sol low"), ("astra", "gpt-6.2-astra low"), ("haiku", "claude-haiku-5-5")):
+            self.assertEqual(ask(m), {"text": full})
+        self.assertEqual(ask("gpt"), {"error": "Сервер не знает такую модель или усилия"})
+        self.assertEqual(ask("sol", "ЛИМИТ"), {"error": "Лимит подписки ChatGPT исчерпан"})
+        for t in ("ФАЙЛ", "СПРОСИ"):      # вместо ответа взялся за действия
+            self.assertEqual(ask("sol", t), {"error": "ChatGPT ответил ошибкой"})
+        # Заранее запущен один ИИ, а спросили другой: отвечает тот, кого спросили.
+        self.assertEqual(ask("astra", path="/warm"), {"ok": True})
+        for _ in range(100):
+            if D.spare: break
+            time.sleep(0.02)
+        pid = D.spare.p.pid
+        self.assertEqual(ask("haiku"), {"text": "claude-haiku-5-5"})
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        D.CODEX, real = T + "/нет", D.CODEX
+        self.assertEqual(ask("sol"), {"error": "ChatGPT на сервере не запустился"}); D.CODEX = real
+
     def test_refuses(self):
         self.assertEqual(post([item(1)], key="чужой".encode().hex()), 401)
         for bad in ([], [item(1)] * 51, [item(1, id="../../etc")], [item(1, at=0)], [item(1, at=True)], [item(1, at=float("nan"))], [item(1, kind="x")], [item(1, text="  ")], [item(1, text=5)],

@@ -1,5 +1,5 @@
 [Unit]
-Description=Text commands for the Diktovka iPhone app (Claude subscription, owner only)
+Description=Text commands for the Diktovka iPhone app (Claude or ChatGPT subscription, owner only)
 After=network.target
 # без ключа службы не бывает: его создаёт человек
 ConditionPathExists=/root/.config/diktovka.token
@@ -11,7 +11,8 @@ StateDirectory=diktovka
 Environment=HOME=/var/lib/diktovka
 Environment=DIKTOVKA_CLAUDE=/run/diktovka-code/claude
 ExecStart=/usr/bin/python3 /run/diktovka-code/diktovka.py
-# видит только себя, программу claude и папку словаря; база, доступы и бот — закрыты
+# Codex для ChatGPT стоит в /usr/local, вход у службы свой: bin/diktovka-chatgpt.sh
+# видит только себя, программы claude и codex и папку словаря; база, доступы и бот — закрыты
 ProtectSystem=strict
 ProtectHome=tmpfs
 PrivateTmp=yes
