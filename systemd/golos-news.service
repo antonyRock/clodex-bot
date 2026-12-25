@@ -1,0 +1,11 @@
+[Unit]
+Description=Voice news to Telegram (only when found; weekly summary on Sunday)
+[Service]
+Type=oneshot
+WorkingDirectory=/root/tg-bot
+EnvironmentFile=/root/.config/tg-bot.env
+EnvironmentFile=/root/.config/claude-token
+Environment=TG_ALLOWED=__TG_ID__
+Environment=HOME=/root
+ExecStart=/usr/bin/python3 /root/tg-bot/golos_news.py
+TimeoutStartSec=1800

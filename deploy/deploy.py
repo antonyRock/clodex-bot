@@ -161,6 +161,8 @@ def main():
         run("systemctl", "enable", "--now", "vpn-stats.timer")   # статистика VPN — только если стоит Xray
     if any(rel.endswith(("ai-news.timer", "ai-news.service")) for rel, _ in changes):
         run("systemctl", "enable", "--now", "ai-news.timer")   # новости ИИ в 11:00
+    if any(rel.endswith(("golos-news.timer", "golos-news.service")) for rel, _ in changes):
+        run("systemctl", "enable", "--now", "golos-news.timer")   # новости о голосе — 11:20, только при находке
     if any(rel.endswith(("meet-nudge.timer", "meet-nudge.service")) for rel, _ in changes):
         run("systemctl", "enable", "--now", "meet-nudge.timer")   # встречи: повестка до, итоги после — 10:00 и 19:00
     if any(rel.endswith(("suggest.timer", "suggest.service")) for rel, _ in changes):
