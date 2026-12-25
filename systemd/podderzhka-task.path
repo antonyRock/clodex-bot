@@ -1,0 +1,6 @@
+[Unit]
+Description=Watch the task outbox of the support bot
+[Path]
+DirectoryNotEmpty=/var/lib/private/podderzhka/zadachi
+[Install]
+WantedBy=multi-user.target

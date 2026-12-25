@@ -13,6 +13,7 @@ import deferred  # отложенные задачи: список и запус
 import selfdeploy  # выкладка кода отложенной задачи кнопкой владельца (selfdeploy.py рядом)
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 import batch
+import tgsend  # сообщения людям с аккаунта владельца: карточка и кнопка (tgsend.py рядом)
 
 TOKEN = os.environ["TG_TOKEN"]
 ALLOWED = {int(x) for x in os.environ.get("TG_ALLOWED", "").split(",") if x.strip()}
@@ -130,7 +131,7 @@ SYSTEM = (
     "Проверку задач и сборку пультов бот в любом случае запускает сам после твоего ответа, если ты менял файлы задач, реестр проектов "
     "или финансы (оплаты, подписки, календарь платежей); можешь запустить и сам, если нужен результат внутри ответа. "
     "Не откладывай из-за них задачу и не пиши, что пульт обновить нельзя. "
-    + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() + daylist.system_note() + topics.SYSTEM_NOTE + selfdeploy.SYSTEM_NOTE +
+    + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() + daylist.system_note() + topics.SYSTEM_NOTE + selfdeploy.SYSTEM_NOTE + tgsend.SYSTEM_NOTE +
     "Почта пользователя __GMAIL__: важные письма за последние дни лежат в "
     "__ПАПКА_АГЕНТА__/07_Важные письма/ГГГГ-ММ.md (отправитель, тема, суть, Message-ID, начало текста). "
     "Отправка писем из бота РАБОТАЕТ (Gmail SMTP, проверено __ДАТА_ПОПОЛНЕНИЯ__). Не говори, что инструмента для почты нет, "
@@ -447,6 +448,9 @@ def run_agent(chat, prompt, target=None):
     if target:  # переключаемся в начале задачи, а не при приёме — иначе предыдущая задача перезапишет диалог
         st = load_state(); st[f"engine_{topics.key(chat)}"] = target[0]; st[sid_key(chat, target[0])] = target[1]; save_state(st)
     chatlog("я", prompt)
+    pressed = tgsend.notes_pop(topics.key(chat))
+    if pressed:   # что стало с карточками сообщений: нажимает владелец, агент этого не видит
+        prompt = pressed + "\n\n" + prompt
     notes = mac_notes_pop(chat)
     if notes:   # ответы Mac-помощника, пришедшие после прошлого сообщения: агент их ещё не видел
         prompt = notes + "\n\n" + prompt
@@ -687,6 +691,8 @@ HELP = ("📋 Команды\n"
         "• «Ответить» (свайп) на ответ агента — продолжить тот диалог, где он написан;\n"
         "• «напомни завтра в 9 позвонить в банк» — бот пришлёт напоминание в этот чат;\n"
         "• «часовой пояс Шанхай» — в поездке: когда не повторять напоминания ночью;\n"
+        "• «напиши Рустаму …», «напиши ему завтра в 12 …» — сообщение с вашего аккаунта Telegram: покажу карточку, уйдёт только после кнопки;\n"
+        "• «что запланировано Рустаму» — запланированные сообщения: удалить кнопкой, перенести — словами;\n"
         "• «создай тему ремонт» — отдельная тема со своей сессией агента;\n"
         "• «переименуй тему в Ремонт кухни» — внутри темы; значок ❗️ у темы — есть ответ, который вы ещё не открыли;\n"
         "• «да» / «нет» — отправить или отменить черновик письма.")
@@ -705,6 +711,7 @@ def model_menu(chat):
 
 def deliver(chat, text, engine):
     """Общая часть ответа: файлы, черновик письма, журнал. Одинакова для Claude и Codex."""
+    text, tg_asks = tgsend.extract(text)   # первым: строки внутри текста сообщения — не команды боту
     paths = re.findall(r"^SEND_FILE:\s*(.+?)\s*$", text, flags=re.M)
     text = re.sub(r"^SEND_FILE:.*$", "", text, flags=re.M)
     moves = [move_file(b) for b in re.findall(r"MOVE_FILE\s*\n(.*?)\nEND_MOVE", text, flags=re.S)]
@@ -738,6 +745,9 @@ def deliver(chat, text, engine):
         warn = limits_text(warn_only=True) if engine == "claude" else ""
         ids = send(chat, text + (f"\n\n{warn}" if warn else ""), html=True, button=True)
         remember(chat, ids, engine)
+    if tg_asks:
+        th = topics.cur()
+        threading.Thread(target=lambda: (topics.set_cur(th), tg_cards(chat, tg_asks)), daemon=True).start()
     if draft:
         if not re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+", draft["to"]):
             send(chat, f"Черновик не годится: непонятный адрес получателя «{draft['to']}».")
@@ -784,6 +794,47 @@ def deliver(chat, text, engine):
         chatlog("бот", note)
         kb = {"inline_keyboard": [[{"text": "🗑 Отменить", "callback_data": f"rm:del:{rid}"}]]} if rid else None
         send_markup(chat, note, kb)
+
+
+def tg_cards(chat, asks):
+    """Карточки сообщений с аккаунта владельца: файл, затем полный текст с кнопками. Отправляет только нажатие (tg_button)."""
+    try:
+        for c in tgsend.cards(asks, topics.key(chat)):
+            if c.get("file"):
+                send_file(chat, c["file"])
+            send_markup(chat, c["text"], tgsend.markup(c["id"]) if c.get("id") else None)
+            chatlog("бот", c["text"])
+    except Exception as e:
+        log("tg cards error", repr(e))
+        send(chat, f"⚠️ Карточка сообщения не получилась: {e}. Ничего не отправлено.")
+
+
+def tg_button(chat, msg, data):
+    """Кнопка под карточкой: одна подтверждённая запись — одно сообщение. Всё, что решает, отправлять ли, — в tgsend.press."""
+    did, note = tgsend.press(data)
+
+    def markup(kb):
+        try:
+            api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id"),
+                                           "reply_markup": json.dumps(kb, ensure_ascii=False)}, timeout=10)
+        except Exception as e:
+            log("tg markup", repr(e))
+    if not note and not did:
+        return
+    markup({"inline_keyboard": []})
+    if not did:
+        chatlog("я", f"кнопка сообщения Telegram → {note}")
+        return send(chat, note)
+    th = topics.cur()
+
+    def run():
+        topics.set_cur(th)
+        note, again = tgsend.run(did)
+        if again:
+            markup(tgsend.markup(did))
+        chatlog("я", f"кнопка сообщения Telegram → {note}")
+        send(chat, note)
+    threading.Thread(target=run, daemon=True).start()
 
 
 def mac_notes_pop(chat):
@@ -1596,6 +1647,8 @@ def handle_callback(cb):
         return day_button(chat, cb.get("message") or {}, data.split(":")[1:])
     if data.startswith("df:") and chat:
         return deferred_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    if data.startswith("ts:") and chat:
+        return tg_button(chat, cb.get("message") or {}, data)
     if data.startswith("sd:") and chat:
         return selfdeploy_button(chat, cb.get("message") or {}, data)
     if data.startswith("fl:") and chat:
@@ -1984,6 +2037,7 @@ def main():
     selfdeploy.resume(selfdeploy_report)   # бот перезапустил деплой кнопкой «Выложить» — дождаться и сообщить итог
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=flush_groups, daemon=True).start()
+    tgsend.recover()
     threading.Thread(target=reminder_loop, daemon=True).start()
     threading.Thread(target=mac_loop, daemon=True).start()
     threading.Thread(target=topic_loop, daemon=True).start()

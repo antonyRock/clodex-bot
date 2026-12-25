@@ -156,11 +156,19 @@ def main():
     if any(rel.endswith("diktovka-diary.path") for rel, _ in changes) and os.path.exists("/root/.config/diktovka.token"):
         run("systemctl", "enable", "diktovka-diary.path")    # дневник диктовок с iPhone
         run("systemctl", "restart", "diktovka-diary.path")
+    if any(rel.endswith(("podderzhka.py", "podderzhka.service", "podderzhka-task.path")) for rel, _ in changes):
+        if os.path.exists("/root/.config/podderzhka.token"):    # бот поддержки «Диктовки Антон»
+            run("systemctl", "enable", "podderzhka", "podderzhka-task.path")
+            run("systemctl", "restart", "podderzhka", "podderzhka-task.path")
+        else:
+            print("Поддержка: нет /root/.config/podderzhka.token — служба podderzhka не запущена (ждёт ключа).")
     if any(rel.endswith(("vpn_stats.py", "vpn-stats.timer", "vpn-stats.service")) for rel, _ in changes) \
             and os.path.exists("/usr/local/bin/xray"):
         run("systemctl", "enable", "--now", "vpn-stats.timer")   # статистика VPN — только если стоит Xray
     if any(rel.endswith(("ai-news.timer", "ai-news.service")) for rel, _ in changes):
         run("systemctl", "enable", "--now", "ai-news.timer")   # новости ИИ в 11:00
+    if any(rel.endswith(("golos-news.timer", "golos-news.service")) for rel, _ in changes):
+        run("systemctl", "enable", "--now", "golos-news.timer")   # новости о голосе — 11:20, только при находке
     if any(rel.endswith(("meet-nudge.timer", "meet-nudge.service")) for rel, _ in changes):
         run("systemctl", "enable", "--now", "meet-nudge.timer")   # встречи: повестка до, итоги после — 10:00 и 19:00
     if any(rel.endswith(("suggest.timer", "suggest.service")) for rel, _ in changes):

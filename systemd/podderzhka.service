@@ -1,0 +1,32 @@
+[Unit]
+Description=Support bot for the Diktovka app (feedback triage)
+After=network.target
+# без ключа службы не бывает: его создаёт человек в @BotFather
+ConditionPathExists=/root/.config/podderzhka.token
+[Service]
+DynamicUser=yes
+EnvironmentFile=/root/.config/claude-token
+Environment=SUPPORT_OWNER=__TG_ID__
+LoadCredential=podderzhka.token:/root/.config/podderzhka.token
+StateDirectory=podderzhka
+Environment=HOME=/var/lib/podderzhka
+Environment=SUPPORT_CLAUDE=/run/podderzhka-bin/claude
+ExecStart=/usr/bin/python3 /run/podderzhka-bin/podderzhka.py
+# писать боту может кто угодно: видит только себя, программу claude, код программы и модель для голосовых; база, доступы и основной бот — закрыты
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+TemporaryFileSystem=/Users:ro
+BindReadOnlyPaths=/root/tg-bot/podderzhka.py:/run/podderzhka-bin/podderzhka.py
+BindReadOnlyPaths=/root/.local/bin/claude:/run/podderzhka-bin/claude
+# минус — «нет папки, не беда»: без кода разбор идёт по отзыву и журналу
+BindReadOnlyPaths=-/root/diktovka-src:/run/podderzhka-kod
+BindReadOnlyPaths=-/root/tg-bot/venv:/run/podderzhka-golos/venv
+BindReadOnlyPaths=-/root/tg-bot/models:/run/podderzhka-golos/models
+MemoryMax=1500M
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
