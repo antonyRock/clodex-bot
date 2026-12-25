@@ -1,0 +1,8 @@
+[Unit]
+Description=Add tasks approved in the support bot to the task base
+[Service]
+Type=oneshot
+ExecStart=/root/clodex-mcp/venv/bin/python /root/tg-bot/podderzhka_task.py
+PrivateNetwork=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
