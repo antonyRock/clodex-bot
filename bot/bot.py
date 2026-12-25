@@ -14,6 +14,7 @@ import selfdeploy  # выкладка кода отложенной задачи
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 import batch
 import tgsend  # сообщения людям с аккаунта владельца: карточка и кнопка (tgsend.py рядом)
+import routerwatch  # «📺 … открыл YouTube» с кнопкой «🚫 Закрыть интернет» (routerwatch.py рядом)
 
 TOKEN = os.environ["TG_TOKEN"]
 ALLOWED = {int(x) for x in os.environ.get("TG_ALLOWED", "").split(",") if x.strip()}
@@ -104,7 +105,11 @@ SYSTEM = (
     "Домашний роутер — по просьбе владельца («отключи интернет телевизору», «закрой ноутбуку до 21:00», «кто в сети», "
     "«ограничь скорость», «верни интернет», «включи режим уроков», «разреши сайт …», «что пытались открыть»). Одна команда, без цепочек: "
     f"{ROUTER_CMD} devices | status | block <устройство> [минут | до ЧЧ:ММ] | unblock <устройство> | "
-    "limit <устройство> <Мбит/с> | unlimit <устройство> | uroki on|off <устройство> | uroki add|del <сайт> | uroki list | uroki log [N]. "
+    "limit <устройство> <Мбит/с> | unlimit <устройство> | uroki on|off <устройство> | uroki add|del <сайт> | uroki list | uroki log [N] | "
+    "watch on|off <устройство> | watch list | history <устройство> [минут]. "
+    "Слежка (watch): у устройства из списка роутер записывает, какие сайты оно открывает; открыли YouTube — владельцу само приходит "
+    "сообщение с кнопкой «🚫 Закрыть интернет». «Что делал ноутбук последние 20 минут» — history <устройство> 20. "
+    "Включай слежку только по просьбе владельца. "
     "Режим уроков (uroki): устройству открыты только сайты из списка с поддоменами, остальное и VPN закрыты; «что пытался открыть» — uroki log, "
     "закрытые адреса там помечены 🚫 — предложи разрешить нужные для учёбы (uroki add), сам не добавляй. "
     "<устройство> — MAC или часть имени из devices (телевизор, ноутбук и т. п.; кто чей — в таблице устройств домашней сети в досье). "
@@ -903,6 +908,46 @@ def mac_button(chat, msg, parts):
     send(chat, note)
 
 
+def owner_chat():
+    return next(iter(ALLOWED)) if len(ALLOWED) == 1 else 0
+
+
+def router_watch_loop():
+    """Раз в минуту: не открывали ли устройства из списка слежения YouTube (агент на роутере, команда events)."""
+    while True:
+        time.sleep(routerwatch.POLL)
+        try:
+            evs = routerwatch.fetch()
+        except Exception as e:
+            log("router watch error", repr(e)); continue
+        chat = owner_chat()
+        for e in evs:
+            if not chat or not routerwatch.fresh(e):
+                continue
+            t = routerwatch.text(e)
+            send_markup(chat, t, routerwatch.kb_block(e["mac"]))
+            chatlog("бот", t)
+
+
+def router_watch_button(chat, msg, data):
+    """Кнопка под «📺 … открыл YouTube»: закрыть / вернуть интернет этому устройству."""
+    b = routerwatch.parse_button(data)
+    if not b:
+        return
+    action, mac = b
+    try:   # кнопку убрать, чтобы не нажать второй раз
+        api("editMessageReplyMarkup", {"chat_id": chat, "message_id": msg.get("message_id")}, timeout=10)
+    except Exception:
+        pass
+
+    def run():
+        ok, note = routerwatch.run_button(ROUTER_CMD, action, mac)
+        chatlog("я", f"кнопка роутера: {action} {mac} → {note[:200]}")
+        kb = routerwatch.kb_unblock(mac) if ok and action == "block" else (routerwatch.kb_block(mac) if ok else None)
+        send_markup(chat, note, kb)
+    threading.Thread(target=run, daemon=True).start()
+
+
 def send_markup(chat, text, kb=None):
     """Простое сообщение с кнопками. Возвращает номер сообщения или None."""
     data = {"chat_id": chat, "text": text[:4000], "disable_web_page_preview": "true"}
@@ -1676,6 +1721,8 @@ def handle_callback(cb):
         fpv_button(chat, cb.get("message") or {}, parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
     elif data.startswith("mc:") and chat:
         mac_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    elif data.startswith("rw:") and chat:
+        router_watch_button(chat, cb.get("message") or {}, data)
     elif data.startswith("de:") and chat:
         doctor_error_button(chat, cb.get("message") or {}, data[3:])
     elif data.startswith("dl:") and chat:
@@ -2040,6 +2087,7 @@ def main():
     tgsend.recover()
     threading.Thread(target=reminder_loop, daemon=True).start()
     threading.Thread(target=mac_loop, daemon=True).start()
+    threading.Thread(target=router_watch_loop, daemon=True).start()
     threading.Thread(target=topic_loop, daemon=True).start()
     off_file = f"{BASE}/offset"
     try:
