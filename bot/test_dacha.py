@@ -68,7 +68,7 @@ class T(unittest.TestCase):
         return code, p.call_args[0][0]
 
     def test_modes(self):
-        for name, (lo, hi, sw) in {"зимний": (5, 7, "off"), "комфорт": (22, 24, "on"), "прогрев": (26, 27, "on")}.items():
+        for name, (lo, hi, sw) in {"зимний": (5, 7, "off"), "комфорт": (23, 24, "on"), "прогрев": (26, 27, "on")}.items():
             code, text = self.run_("mode", name)
             self.assertEqual(code, 0, text)
             self.assertTrue(all(D.limits(d) == (lo, hi, True) for d in self.f.homes["Дом"][:2]))
@@ -91,7 +91,7 @@ class T(unittest.TestCase):
     def test_dry(self):
         code, text = self.run_("mode", "комфорт", "проба")
         self.assertEqual((code, self.f.sets), (0, []))
-        self.assertIn("Кухня: 22–24, «Авто» включить", text)
+        self.assertIn("Кухня: 23–24, «Авто» включить", text)
 
     def test_retry_and_failure(self):
         self.f.fail = {"a": 1}
@@ -119,7 +119,7 @@ class T(unittest.TestCase):
         self.f.sets.clear()
         self.assertEqual(self.run_("mode", "комфорт", "мама")[0], 0)
         self.assertEqual({i for i, _ in self.f.sets}, {"k", "m"})   # ни бойлера, ни своего дома
-        self.assertTrue(all(D.limits(d) == (22, 24, True) for d in self.f.homes["Второй"][:2]))
+        self.assertTrue(all(D.limits(d) == (23, 24, True) for d in self.f.homes["Второй"][:2]))
         self.assertEqual(self.run_("mode", "зимний", "мама")[0], 0)
         self.assertEqual(D.limits(self.f.homes["Второй"][0]), (3, 6, True))
 
