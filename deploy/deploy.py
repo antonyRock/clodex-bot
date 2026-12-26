@@ -153,6 +153,12 @@ def main():
             run("systemctl", "restart", "diktovka")
         else:
             print("Диктовка: нет /root/.config/diktovka.token — служба diktovka не запущена (ждёт ключа).")
+    if any(rel.endswith(("dacha_http.py", "dacha-http.service")) for rel, _ in changes):
+        if os.path.exists("/root/.config/dacha.token"):    # кнопки отопления на iPhone
+            run("systemctl", "enable", "dacha-http")
+            run("systemctl", "restart", "dacha-http")
+        else:
+            print("Дача: нет /root/.config/dacha.token — служба dacha-http не запущена (ждёт ключа).")
     if any(rel.endswith("diktovka-diary.path") for rel, _ in changes) and os.path.exists("/root/.config/diktovka.token"):
         run("systemctl", "enable", "diktovka-diary.path")    # дневник диктовок с iPhone
         run("systemctl", "restart", "diktovka-diary.path")

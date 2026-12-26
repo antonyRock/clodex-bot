@@ -1,0 +1,16 @@
+[Unit]
+Description=Heating buttons for the owner's iPhone (Apple Shortcuts)
+After=network.target
+# без ключа службы не бывает: его создаёт человек
+ConditionPathExists=/root/.config/dacha.token
+[Service]
+ExecStart=/usr/bin/python3 /root/tg-bot/dacha_http.py
+Restart=always
+# пишет только ключ входа eWeLink рядом с настройками
+ProtectSystem=strict
+ReadWritePaths=/root/.config
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
