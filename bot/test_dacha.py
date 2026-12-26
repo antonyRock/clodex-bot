@@ -111,6 +111,26 @@ class T(unittest.TestCase):
         self.assertIn("Спальня — своя программа", text)
         self.assertEqual([i for i, _ in self.f.sets], ["w"])
 
+    def test_own_limits(self):
+        with open(self.conf, "a") as f:
+            f.write("EWL_HOME_COMFORT=Спальня=24-26\n")
+        self.f.homes["Дом"].append(th("c", "Чулан", "20", online=False))
+        code, text = self.run_("mode", "комфорт")
+        self.assertEqual([D.limits(d) for d in self.f.homes["Дом"][:2]], [(23, 24, True), (24, 26, True)])
+        self.assertIn("выключать выше 24 °C; Спальня 24–26", text)
+        self.assertIn("Режим: Комфорт", self.run_("report")[1])   # молчащий чулан режим не прячет
+        self.run_("mode", "зимний")
+        self.assertEqual(D.limits(self.f.homes["Дом"][1]), (5, 7, True))   # другие режимы — общие границы
+        self.assertIn("Режим: Зимний", self.run_("report")[1])
+        self.run_("mode", "комфорт", "мама")
+        self.assertEqual(D.limits(self.f.homes["Второй"][0]), (23, 24, True))
+        with open(self.conf, "a") as f:
+            f.write("EWL_HOME_COMFORT=Спальня=24-60\n")
+        self.f.sets.clear()
+        with self.assertRaisesRegex(D.Err, "неверные границы"):
+            D.main(["mode", "комфорт"])
+        self.assertEqual(self.f.sets, [])
+
     def test_mama(self):
         code, text = self.run_("mode", "зимний", "мама")
         self.assertEqual(code, 0, text)

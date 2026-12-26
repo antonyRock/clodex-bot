@@ -4,7 +4,7 @@
   dacha.py report            — отчёт по своему дому: температура по комнатам, что греет, бойлер, связь
   dacha.py report все        — отчёт по всем домам аккаунта (только чтение)
   dacha.py mode зимний       — все реле: включать ниже 5, выключать выше 7 °C; бойлер выключить
-  dacha.py mode комфорт      — 23 / 24 °C; бойлер включить
+  dacha.py mode комфорт      — 23 / 24 °C, у комнат из EWL_HOME_COMFORT — свои границы; бойлер включить
   dacha.py mode прогрев      — 26 / 27 °C; бойлер включить
   dacha.py mode <режим> мама — то же во втором доме; зимний там: греть только комнаты с водой, остальные реле выключить; бойлер не трогает
   dacha.py mode <режим> [мама] проба — показать, что изменится, ничего не меняя
@@ -13,6 +13,7 @@
 Второй дом — чужой аккаунт с общим доступом: менять по прямому решению владельца бота (2026-12-26), хозяев предупредить.
 Границы хранит само реле: защита от мороза работает и без интернета. После записи всё перечитывается и сверяется.
 Настройки — /root/.config/ewelink.env (600): EWL_LOGIN, EWL_PASS, EWL_COUNTRY=+7, EWL_HOME, EWL_BOILER;
+EWL_HOME_COMFORT="Детская=24-26" — комнаты своего дома с другими границами в «Комфорте»;
 EWL_HOME2, EWL_HOME2_WINTER="Кухня=3-6,Ванная=4-6" — комнаты с водой второго дома. Ключ входа — рядом, .token.
 Облако пускает один вход на приложение: вход с другого компьютера гасит ключ — тогда скрипт входит заново сам."""
 import base64, copy, fcntl, json, os, sys, time, urllib.error, urllib.parse, urllib.request
@@ -166,24 +167,36 @@ def g(x):
     return f"{x:g}".replace(".", ",")
 
 
-def mode_of(hs):
-    ls = {limits(d) for d in hs}
-    if len(ls) == 1 and None not in ls:
-        lo, hi, on = ls.pop()
-        for name, m in MODES.items():
-            if on and (lo, hi) == m[:2]:
-                return name.capitalize()
+def rooms(cl, key):
+    """Комнаты со своими границами из настроек: «Кухня=3-6,Ванная=4-6» → {название строчными: (ниже, выше)}."""
+    out = {}
+    for part in filter(None, (x.strip() for x in cl.c.get(key, "").split(","))):
+        room, _, rng = part.partition("=")
+        a, _, b = rng.partition("-")
+        if num(a) is None or num(b) is None or not 2 <= num(a) < num(b) <= 27:
+            raise Err(f"В настройках eWeLink неверные границы комнат ({key}).")
+        out[room.strip().lower()] = (num(a), num(b))
+    return out
+
+
+def mode_of(hs, comfort):
+    """Режим по реле, которые в сети: молчащее реле не должно прятать режим остальных."""
+    hs = [d for d in hs if d.get("online")]
+    for name, m in MODES.items():
+        own = comfort if name == "комфорт" else {}
+        if hs and all(limits(d) == (*own.get((d.get("name") or "").lower(), m[:2]), True) for d in hs):
+            return name.capitalize()
     return ""
 
 
-def report(home, devs, boiler_name, second=False):
+def report(home, devs, boiler_name, second=False, comfort=None):
     hs, out = heaters(devs), [f"🏠 **{home}**"]
     live = [d for d in devs if d.get("online")]
     if devs and not live:
         return "\n".join(out + ["❌ Ни одно устройство не в сети: в доме нет интернета или света. Реле держат последние границы сами."])
     out.append(f"📶 Связь есть: в сети {len(live)} из {len(devs)} устройств")
     if hs:
-        out.append(f"🎛 Режим: {mode_of(hs) or 'разный или не задан'}")
+        out.append(f"🎛 Режим: {mode_of(hs, comfort or {}) or 'разный или не задан'}")
         out.append(f"🔥 Греют: {sum(1 for d in hs if d.get('online') and d['params'].get('switch') == 'on')} из {len(hs)}")
     b = boiler(devs, boiler_name)
     if b:
@@ -211,18 +224,13 @@ def plan(cl, name, second):
     """Что должно быть на каждом реле: (дом, функция реле → (ниже, выше) или None — выключить, бойлер on/off или None — не трогать)."""
     lo, hi, sw = MODES[name]
     if not second:
-        return cl.c["EWL_HOME"], lambda d: (lo, hi), sw
+        own = rooms(cl, "EWL_HOME_COMFORT") if name == "комфорт" else {}
+        return cl.c["EWL_HOME"], lambda d: own.get((d.get("name") or "").lower(), (lo, hi)), sw
     if not cl.c.get("EWL_HOME2"):
         raise Err("Второй дом в настройках eWeLink не задан.")
     if name != "зимний":
         return cl.c["EWL_HOME2"], lambda d: (lo, hi), None
-    keep = {}   # зимой во втором доме греются только комнаты с водой, остальные реле выключены
-    for part in filter(None, (x.strip() for x in cl.c.get("EWL_HOME2_WINTER", "").split(","))):
-        room, _, rng = part.partition("=")
-        a, _, b = rng.partition("-")
-        if num(a) is None or num(b) is None or not 2 <= num(a) < num(b) <= 27:
-            raise Err("В настройках второго дома неверные зимние границы.")
-        keep[room.strip().lower()] = (num(a), num(b))
+    keep = rooms(cl, "EWL_HOME2_WINTER")   # зимой во втором доме греются только комнаты с водой, остальные реле выключены
     if not keep:
         raise Err("Для второго дома не заданы комнаты, которые греть зимой.")
     return cl.c["EWL_HOME2"], lambda d: keep.get((d.get("name") or "").lower()), None
@@ -302,13 +310,14 @@ def set_mode(cl, name, second=False, dry=False):
     if second and name == "зимний":
         out.append("Греются только комнаты с водой: " + ", ".join(f"{d['name']} {g(want(d)[0])}–{g(want(d)[1])} °C" for d in hs if want(d)) + "; остальные выключены")
     else:
-        out.append(f"Включать ниже {g(MODES[name][0])}, выключать выше {g(MODES[name][1])} °C")
+        own = [f"{d['name']} {g(want(d)[0])}–{g(want(d)[1])}" for d in hs if want(d) != MODES[name][:2]]
+        out.append(f"Включать ниже {g(MODES[name][0])}, выключать выше {g(MODES[name][1])} °C" + ("; " + ", ".join(own) if own else ""))
     out += [f"⚠️ {d['name']} — {bad.get(d['deviceid'], 'не подтвердило')}" for d in hs if not matches(d, want(d))]
     b_ok = not sw or (bool(b) and bool(b.get("online")) and outlet(b) == sw)
     if sw:
         out.append(f"🚿 Бойлер {'включён' if sw == 'on' else 'выключен'}" if b_ok
                    else "⚠️ Бойлер не переключился" + ("" if b and b.get("online") else ": не в сети" if b else ": не нашёл розетку"))
-    return "\n".join(out + ["", report(home, devs, cl.c["EWL_BOILER"], second)]), done == len(hs) and b_ok
+    return "\n".join(out + ["", report(home, devs, cl.c["EWL_BOILER"], second, {} if second else rooms(cl, "EWL_HOME_COMFORT"))]), done == len(hs) and b_ok
 
 
 def main(a):
@@ -319,7 +328,7 @@ def main(a):
         if a[1:] == [] and cl.c["EWL_HOME"] not in homes:
             raise Err(f"В eWeLink нет дома «{cl.c['EWL_HOME']}».")
         names = list(homes) if a[1:] else [cl.c["EWL_HOME"]]
-        print("\n\n".join(report(n, homes[n], cl.c["EWL_BOILER"], n != cl.c["EWL_HOME"]) for n in names))
+        print("\n\n".join(report(n, homes[n], cl.c["EWL_BOILER"], n != cl.c["EWL_HOME"], rooms(cl, "EWL_HOME_COMFORT") if n == cl.c["EWL_HOME"] else {}) for n in names))
         return 0
     if len(a) >= 2 and a[0] == "mode" and a[1] in MODES and a[2:] in ([], ["проба"], ["мама"], ["мама", "проба"]):
         cl = Cloud()
