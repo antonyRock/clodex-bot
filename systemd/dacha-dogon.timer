@@ -1,0 +1,7 @@
+[Unit]
+Description=Heating: every 5 minutes, only when some relay has missed the mode
+[Timer]
+OnCalendar=*:2/5
+Persistent=false
+[Install]
+WantedBy=timers.target

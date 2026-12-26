@@ -1,0 +1,12 @@
+[Unit]
+Description=Heating: send the last mode to relays that were offline
+# нет неполученных приказов — не запускаемся
+ConditionPathExists=/root/.config/ewelink.env.pending
+[Service]
+Type=oneshot
+WorkingDirectory=/root/tg-bot
+EnvironmentFile=/root/.config/tg-bot.env
+Environment=TG_ALLOWED=__TG_ID__
+Environment=HOME=/root
+ExecStart=/usr/bin/python3 /root/tg-bot/dacha.py dogon
+TimeoutStartSec=180

@@ -8,6 +8,11 @@
   dacha.py mode прогрев      — 26 / 27 °C; бойлер включить
   dacha.py mode <режим> мама — то же во втором доме; зимний там: греть только комнаты с водой, остальные реле выключить; бойлер не трогает
   dacha.py mode <режим> [мама] проба — показать, что изменится, ничего не меняя
+  dacha.py dogon             — отправить последний режим тем, кто его не получил (таймер dacha-dogon, раз в 5 минут)
+
+Кто не получил приказ (не в сети, не подтвердил), записан в .pending рядом с настройками; новый режим эту запись заменяет.
+Нет записи — догон в облако не ходит. «Комфорт» и «Прогрев» догоняют 3 дня, «Зимний» — без срока: он защищает от мороза.
+Получившее приказ реле догон больше не трогает: выключили «Авто» руками — так и останется, это покажет отчёт.
 
 Меняет только реле отопления (THR316D/THR320D — тип 181, TH10/TH16 — тип 15) и розетку EWL_BOILER. Другие розетки (интернет, свет) не трогает.
 Второй дом — чужой аккаунт с общим доступом: менять по прямому решению владельца бота (2026-12-26), хозяев предупредить.
@@ -23,6 +28,7 @@ from ewelink_sign import APPID, REGIONS, sign
 
 CONF = os.environ.get("EWL_CONF") or "/root/.config/ewelink.env"
 MODES = {"зимний": (5.0, 7.0, "off"), "комфорт": (23.0, 24.0, "on"), "прогрев": (26.0, 27.0, "on")}
+WAIT = 3 * 86400   # сколько догонять «Комфорт» и «Прогрев»: дальше приказ мог устареть
 PAUSE = 0.6   # облако просит не чаще раза в 0,5 с
 
 
@@ -189,7 +195,45 @@ def mode_of(hs, comfort):
     return ""
 
 
-def report(home, devs, boiler_name, second=False, comfort=None):
+def pending():
+    """Приказы, которые дошли не до всех: {дом: {mode, second, ts, ids: {id: [название, причина]}}}."""
+    try:
+        with open(CONF + ".pending", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise Err("Не читается список реле, которые ждут приказ (.pending).")
+
+
+def remember(home, name, second, ids, ts=None):
+    p = pending()
+    p.pop(home, None)
+    if ids:
+        p[home] = {"mode": name, "second": second, "ts": ts or time.time(), "ids": ids}
+    file = CONF + ".pending"
+    if not p:
+        if os.path.exists(file):
+            os.remove(file)
+        return
+    fd = os.open(file + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(p, f, ensure_ascii=False)
+    os.replace(file + ".new", file)
+
+
+def alive(w):
+    return w["mode"] == "зимний" or time.time() - w["ts"] < WAIT
+
+
+def missed(w):
+    """Строки «приказ не получили» для ответа и отчёта."""
+    return [f"❗️ **Внимание: приказ «{w['mode'].capitalize()}» не получили:**"] + [f"❗️ {n} — {why}" for n, why in w["ids"].values()] + [
+        "Отправлю сам, как только ответят."]
+
+
+def report(home, devs, boiler_name, second=False, comfort=None, told=False):
+    """told — о неполучивших приказ уже сказано выше, в ответе на режим."""
     hs, out = heaters(devs), [f"🏠 **{home}**"]
     live = [d for d in devs if d.get("online")]
     if devs and not live:
@@ -203,6 +247,8 @@ def report(home, devs, boiler_name, second=False, comfort=None):
         out.append("🚿 Бойлер: " + ("⚠️ не в сети" if not b.get("online") else "включён" if outlet(b) == "on" else "выключен"))
     if hs:
         out.append("")
+    w = pending().get(home)
+    w = w if w and alive(w) else None
     off = []
     for d in hs:
         p, l, t = d["params"], limits(d), num(d["params"].get("currentTemperature"))
@@ -211,12 +257,14 @@ def report(home, devs, boiler_name, second=False, comfort=None):
             out.append(f"⚠️ {d.get('name')} — не в сети, последнее {temp}")
         else:
             out.append(f"{'🔥' if p.get('switch') == 'on' else '⚪️'} {d.get('name')} — {temp}" + (f" ({g(l[0])}–{g(l[1])})" if l and l[2] else ""))
-        if not l or not l[2]:
+        if (not l or not l[2]) and not (w and d["deviceid"] in w["ids"]):
             off.append(d.get("name"))
+    if w and not told:
+        out += ["", *missed(w)]
     if off and second:
         out += ["", "ℹ️ «Авто» выключено: " + ", ".join(off)]
     elif off:
-        out += ["", "⚠️ «Авто» выключено, защиты от мороза нет: " + (", ".join(off) if len(off) < len(hs) else "все реле")]
+        out += ["", "❗️ «Авто» выключено, сами не включатся, даже если похолодает: " + (", ".join(off) if len(off) < len(hs) else "все реле")]
     return "\n".join(out)
 
 
@@ -286,6 +334,9 @@ def set_mode(cl, name, second=False, dry=False):
         out.append("• Бойлер: " + ("не трогаю" if not sw else "не нашёл" if not b else "не в сети" if not b.get("online")
                                    else "уже так" if outlet(b) == sw else "включить" if sw == "on" else "выключить"))
         return "\n".join(out), True
+    # Записываем до отправки: если всё оборвётся на середине, догон доведёт этот режим, а не прошлый
+    remember(home, name, second, {d["deviceid"]: [d["name"], "не подтвердило"] for d in hs + ([b] if b else [])
+                                   if (outlet(d) != sw if d is b else not custom(d) and not matches(d, want(d)))})
     for _ in (0, 1):   # вторая попытка — только для тех, у кого не сошлось
         for d in hs:
             if not d.get("online"):
@@ -306,18 +357,62 @@ def set_mode(cl, name, second=False, dry=False):
         if not [v for v in bad.values() if v.startswith("не п")] and (not b or not b.get("online") or outlet(b) == sw):
             break
     done = sum(matches(d, want(d)) for d in hs)
-    out = [f"{'✅' if done == len(hs) else '⚠️'} **{home}: режим «{name.capitalize()}» — {done} из {len(hs)} реле**"]
+    b_ok = not sw or (bool(b) and bool(b.get("online")) and outlet(b) == sw)
+    ids = {d["deviceid"]: [d["name"], bad.get(d["deviceid"], "не подтвердило")] for d in hs if not custom(d) and not matches(d, want(d))}
+    if b and not b_ok:
+        ids[b["deviceid"]] = [b["name"], "не подтвердил" if b.get("online") else "не в сети"]
+    remember(home, name, second, ids)
+    out = [f"{'✅' if done == len(hs) and b_ok else '❗️'} **{home}: режим «{name.capitalize()}» — {done} из {len(hs)} реле**"]
     if second and name == "зимний":
         out.append("Греются только комнаты с водой: " + ", ".join(f"{d['name']} {g(want(d)[0])}–{g(want(d)[1])} °C" for d in hs if want(d)) + "; остальные выключены")
     else:
         own = [f"{d['name']} {g(want(d)[0])}–{g(want(d)[1])}" for d in hs if want(d) != MODES[name][:2]]
         out.append(f"Включать ниже {g(MODES[name][0])}, выключать выше {g(MODES[name][1])} °C" + ("; " + ", ".join(own) if own else ""))
-    out += [f"⚠️ {d['name']} — {bad.get(d['deviceid'], 'не подтвердило')}" for d in hs if not matches(d, want(d))]
-    b_ok = not sw or (bool(b) and bool(b.get("online")) and outlet(b) == sw)
-    if sw:
-        out.append(f"🚿 Бойлер {'включён' if sw == 'on' else 'выключен'}" if b_ok
-                   else "⚠️ Бойлер не переключился" + ("" if b and b.get("online") else ": не в сети" if b else ": не нашёл розетку"))
-    return "\n".join(out + ["", report(home, devs, cl.c["EWL_BOILER"], second, {} if second else rooms(cl, "EWL_HOME_COMFORT"))]), done == len(hs) and b_ok
+    if sw and (b_ok or not b):
+        out.append("❗️ Бойлер не переключился: не нашёл розетку" if not b else f"🚿 Бойлер {'включён' if sw == 'on' else 'выключен'}")
+    out += [f"❗️ {d['name']} — своя программа «Авто», не трогал" for d in hs if custom(d)]
+    if ids:
+        out += ["", *missed(pending()[home])]
+    return "\n".join(out + ["", report(home, devs, cl.c["EWL_BOILER"], second, {} if second else rooms(cl, "EWL_HOME_COMFORT"), told=True)]), done == len(hs) and b_ok
+
+
+def dogon(cl):
+    """Отправить режим только тем, кто его не получил и появился в сети. Возвращает текст для владельца или ""."""
+    out, homes = [], cl.homes()
+    for home, w in pending().items():
+        _, want, sw = plan(cl, w["mode"], w["second"])
+        def left(devs):
+            return {d["deviceid"]: d for d in devs if d["deviceid"] in w["ids"]
+                    and d.get("name") == w["ids"][d["deviceid"]][0]}   # переименовали — границы по имени уже не те, не трогаем
+        def good(d):
+            return outlet(d) == sw if kind(d) == 190 else matches(d, want(d))
+        todo = [d for d in left(homes.get(home, [])).values() if d.get("online") and (kind(d) == 190 or not custom(d))]
+        for d in todo:
+            if not good(d):
+                cl.set(d["deviceid"], {"switches": [{"switch": sw, "outlet": 0}]} if kind(d) == 190 else params(d, want(d)))
+        if not todo:
+            continue
+        time.sleep(4 * (PAUSE > 0))
+        now = left(cl.homes().get(home, []))
+        got = [d["deviceid"] for d in todo if d["deviceid"] in now and now[d["deviceid"]].get("online") and good(now[d["deviceid"]])]
+        if got:
+            names = ", ".join(w["ids"][i][0] for i in got)
+            rest = {i: v for i, v in w["ids"].items() if i not in got}
+            remember(home, w["mode"], w["second"], rest, w["ts"])
+            out.append(f"✅ {home}: снова на связи, режим «{w['mode'].capitalize()}» дошёл — {names}" + (
+                "\n❗️ Ещё ждут: " + ", ".join(v[0] for v in rest.values()) if rest else ""))
+    return "\n\n".join(out)
+
+
+def tell(text):
+    """Сообщение владельцу в Telegram; без ключа бота — только в журнал сервера."""
+    tok, chat = os.environ.get("TG_TOKEN"), os.environ.get("TG_ALLOWED", "").split(",")[0].strip()
+    if tok and chat:
+        try:
+            urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/sendMessage",
+                                   urllib.parse.urlencode({"chat_id": chat, "text": text}).encode(), timeout=30)
+        except OSError as e:   # в тексте ошибки может быть адрес с ключом
+            print("Telegram не принял сообщение:", type(e).__name__)
 
 
 def main(a):
@@ -337,6 +432,26 @@ def main(a):
             text, ok = set_mode(cl, a[1], "мама" in a[2:], "проба" in a[2:])
         print(text)
         return 0 if ok else 1
+    if a == ["dogon"]:
+        if not pending():
+            return 0
+        with open(CONF + ".lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            for home, w in pending().items():
+                if not alive(w):
+                    remember(home, w["mode"], w["second"], {})
+                    text = f"❗️ {home}: режим «{w['mode'].capitalize()}» за 3 дня так и не дошёл — " + ", ".join(v[0] for v in w["ids"].values()) + ". Больше не пробую."
+                    print(text)
+                    tell(text)
+            try:
+                text = dogon(Cloud()) if pending() else ""
+            except Err as e:   # облако сбоит — попробуем через 5 минут; неполученное видно в отчёте
+                print(f"❌ {e}")
+                return 0
+        if text:
+            print(text)
+            tell(text)
+        return 0
     print(__doc__)
     return 2
 

@@ -270,14 +270,14 @@ def build(auth=None):
 
     @mcp.tool(name="clodex_dacha_report", annotations={"readOnlyHint": True, "openWorldHint": True})
     async def clodex_dacha_report(question: Q, all_homes: Annotated[bool, Field(description="Все дома аккаунта, а не только свой")] = False) -> str:
-        """Отчёт по даче __ИМЯ_Р__: температура по комнатам, что греет, режим, бойлер, есть ли связь с домом. Звать на «что на даче», «какая температура на даче», «греет ли». Передай как есть, ⚠️ не пропускай."""
+        """Отчёт по даче __ИМЯ_Р__: температура по комнатам, что греет, режим, бойлер, есть ли связь с домом. Звать на «что на даче», «какая температура на даче», «греет ли». Передай как есть, ❗️ и ⚠️ не пропускай."""
         return await call("clodex_dacha_report", question, "все" if all_homes else "", lambda: T.dacha("report", *(["все"] if all_homes else [])))
 
     @mcp.tool(name="clodex_dacha_mode", annotations=EXT)
     async def clodex_dacha_mode(question: Q, mode: Annotated[Literal["зимний", "комфорт", "прогрев"], Field(description="зимний — 5–7 °C, бойлер выключить; комфорт — 23–24 (у отдельных комнат свои границы), прогрев — 26–27, бойлер включить")],
                                 mama: Annotated[bool, Field(description="Дом мамы вместо своего — только если он назван прямо. Зимний там: греть лишь комнаты с водой, остальное выключить")] = False,
                                 dry_run: Annotated[bool, Field(description="Только показать, что изменится")] = False) -> str:
-        """Включить режим отопления на даче сразу на всех реле и переключить бойлер. Только когда __ИМЯ__ сам назвал режим в этом чате; «я уехал», «еду на дачу» — сначала спроси. Занимает до минуты, в ответе — что получилось на каждом реле."""
+        """Включить режим отопления на даче сразу на всех реле и переключить бойлер. Только когда __ИМЯ__ сам назвал режим в этом чате; «я уехал», «еду на дачу» — сначала спроси. Занимает до минуты, в ответе — что получилось на каждом реле; ❗️ «приказ не получили» передай обязательно, им режим уйдёт сам, когда появятся в сети."""
         return await call("clodex_dacha_mode", question, mode + (" мама" if mama else ""), lambda: T.dacha("mode", mode, *(["мама"] if mama else []), *(["проба"] if dry_run else [])))
 
     @mcp.tool(name="clodex_youtube", annotations={"readOnlyHint": True, "openWorldHint": True})

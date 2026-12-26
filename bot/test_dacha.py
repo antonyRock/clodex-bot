@@ -153,7 +153,8 @@ class T(unittest.TestCase):
         self.f.homes["Дом"][2]["online"] = False
         code, text = self.run_("mode", "зимний")
         self.assertEqual(code, 1)
-        self.assertIn("Бойлер не переключился: не в сети", text)
+        self.assertIn("❗️ Бойлер — не в сети", text)
+        self.assertNotIn("🚿 Бойлер выключен\n", text)
 
     def test_report(self):
         text = self.run_("report")[1]
@@ -164,6 +165,92 @@ class T(unittest.TestCase):
         for d in self.f.homes["Дом"]:
             d["online"] = False
         self.assertIn("нет интернета или света", self.run_("report")[1])
+
+    def dogon(self):
+        with mock.patch.object(D, "tell") as t, mock.patch("builtins.print"):
+            self.assertEqual(D.main(["dogon"]), 0)
+        return "\n".join(c[0][0] for c in t.call_args_list)
+
+    def test_dogon(self):
+        a, b, w = self.f.homes["Дом"][:3]
+        a["online"] = w["online"] = False
+        text = self.run_("mode", "комфорт")[1]
+        self.assertTrue(text.startswith("❗️"))
+        self.assertIn("приказ «Комфорт» не получили:**\n❗️ Кухня — не в сети\n❗️ Бойлер — не в сети\nОтправлю сам", text)
+        self.assertEqual(text.count("не получили"), 1)   # в ответе на режим — один раз
+        rep = self.run_("report")[1]
+        self.assertIn("❗️ Кухня — не в сети", rep)
+        self.assertNotIn("«Авто» выключено", rep)
+        self.assertEqual(os.stat(self.conf + ".pending").st_mode & 0o777, 0o600)
+        self.f.sets.clear()
+        self.assertEqual((self.dogon(), self.f.sets), ("", []))   # ещё не в сети — молчит
+        b["params"]["autoControlEnabled"] = 0   # получил приказ, потом выключили руками — не трогаем
+        a["online"] = True
+        w["params"]["switches"][0]["switch"] = "off"
+        text = self.dogon()
+        self.assertIn("дошёл — Кухня\n❗️ Ещё ждут: Бойлер", text)
+        self.assertEqual([i for i, _ in self.f.sets], ["a"])
+        self.assertEqual(D.limits(a), (23, 24, True))
+        w["online"] = True
+        self.assertIn("дошёл — Бойлер", self.dogon())
+        self.assertEqual(D.outlet(w), "on")
+        self.assertFalse(os.path.exists(self.conf + ".pending"))
+        self.assertIn("«Авто» выключено, сами не включатся, даже если похолодает: Спальня", self.run_("report")[1])
+        with mock.patch.object(D, "Cloud") as c:   # ждать некого — в облако не ходим
+            self.assertEqual(self.dogon(), "")
+            c.assert_not_called()
+
+    def test_dogon_last_order_wins(self):
+        a = self.f.homes["Дом"][0]
+        a["online"] = False
+        self.run_("mode", "прогрев")
+        self.run_("mode", "зимний")
+        a["online"] = True
+        self.dogon()
+        self.assertEqual(D.limits(a), (5, 7, True))
+
+    def test_dogon_unconfirmed_and_broken(self):
+        self.f.fail = {"a": 3}
+        self.run_("mode", "комфорт")
+        self.assertEqual(self.dogon(), "")   # снова не приняло — ждёт дальше
+        self.assertIn("Кухня", self.dogon())
+        self.run_("mode", "прогрев")
+        with mock.patch.object(D.Cloud, "set", side_effect=D.Err("обрыв")):
+            with self.assertRaises(D.Err):
+                D.main(["mode", "зимний"])
+        self.dogon()   # обрыв на середине: доводим последний режим
+        self.assertTrue(all(D.limits(d) == (5, 7, True) for d in self.f.homes["Дом"][:2]))
+        self.assertEqual(D.outlet(self.f.homes["Дом"][2]), "off")
+
+    def test_dogon_cloud_down_and_renamed(self):
+        a = self.f.homes["Дом"][0]
+        a["online"] = False
+        self.run_("mode", "комфорт")
+        with mock.patch.object(D.Cloud, "homes", side_effect=D.Err("нет связи")):
+            self.assertEqual(self.dogon(), "")
+        a["online"], a["name"] = True, "Веранда"
+        self.f.sets.clear()
+        self.assertEqual((self.dogon(), self.f.sets), ("", []))
+
+    def test_dogon_expires(self):
+        a = self.f.homes["Дом"][0]
+        a["online"] = False
+        for mode, stays in (("комфорт", False), ("зимний", True)):
+            self.run_("mode", mode)
+            p = D.pending()
+            p["Дом"]["ts"] -= D.WAIT + 1
+            with open(self.conf + ".pending", "w") as f:
+                json.dump(p, f)
+            self.assertEqual("за 3 дня" in self.dogon(), not stays)
+            self.assertEqual("Дом" in D.pending(), stays)
+
+    def test_dogon_mama(self):
+        self.f.homes["Второй"][1]["online"] = False
+        self.run_("mode", "зимний", "мама")
+        self.f.homes["Второй"][1]["online"] = True
+        self.f.sets.clear()
+        self.assertIn("Кабинет", self.dogon())
+        self.assertEqual(self.f.sets, [("k", {"mainSwitch": "off", "deviceType": "normal", "switch": "off"})])
 
     def test_token(self):
         self.run_("report")
