@@ -29,18 +29,20 @@ class T(unittest.TestCase):
 
         self.models = {"GigaAM-v4": {"model.safetensors": "1", "README.md": "1"}}
         self.commits = [("c1", "Fx: onnx")]
-        self.down = ""
+        self.down, self.tags, self.repos = "", {}, []
 
     def net(self, url):
         """Вместо Hugging Face и GitHub: self.models — файлы моделей, self.commits — правки, новые первыми."""
         if self.down and self.down in url:
             raise OSError("нет сети")
         if "author=" in url:
-            return [{"id": "ai-sage/" + n, "sha": json.dumps(f), "pipeline_tag": "automatic-speech-recognition",
+            return [{"id": "ai-sage/" + n, "sha": json.dumps(f), "pipeline_tag": self.tags.get(n, "automatic-speech-recognition"),
                      "lastModified": "2026-12-25T00:00:00Z"} for n, f in self.models.items()]
         if "?blobs" in url:
             files = self.models[url.split("?")[0].split("/")[-1]]
             return {"siblings": [{"rfilename": n, "blobId": b} for n, b in files.items()]}
+        if "/orgs/" in url:
+            return self.repos
         if "/commits" in url:
             return [{"sha": s, "html_url": "https://github.com/x/commit/" + s, "commit": {"message": m}}
                     for s, m in self.commits]
@@ -183,6 +185,34 @@ class T(unittest.TestCase):
         self.day(1, [])
         self.day(2, [])
         self.assertEqual([t.count("новая модель") for t in self.sent], [3, 1])
+
+    def test_sber_other_speech_models(self):
+        self.day(0, [])
+        self.models["GigaEdge-Models"] = {"tts/decoder.onnx": "1"}
+        self.models["GigaChat9"] = {"model.safetensors": "1"}
+        self.tags = {"GigaEdge-Models": "text-to-speech", "GigaChat9": "text-generation"}
+        self.day(1, [])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("🗣 Голос · <b>GigaEdge-Models: новая модель", self.sent[0])
+        self.assertNotIn("GigaChat9", self.sent[0])
+
+    def test_sber_known_models_not_news_after_upgrade(self):
+        self.models["GigaEdge-Models"] = {"tts/decoder.onnx": "1"}
+        self.day(0, [])
+        st = json.load(open(g.STATE, encoding="utf-8"))   # отметки прежней версии: только GigaAM
+        del st["gigaam"]["speech"], st["gigaam"]["models"]["ai-sage/GigaEdge-Models"]
+        json.dump(st, open(g.STATE, "w", encoding="utf-8"))
+        self.day(1, [])
+        self.assertEqual(self.sent, [])
+        self.models["GigaEdge-Models"]["tts/decoder.onnx"] = "2"
+        self.day(2, [])
+        self.assertIn("GigaEdge-Models: обновились файлы", self.sent[0])
+
+    def test_sber_new_project_goes_to_claude(self):
+        self.repos = [{"created_at": "2026-12-22T00:00:00Z", "html_url": "https://github.com/salute-developers/new"},
+                      {"created_at": "2026-01-01T00:00:00Z", "html_url": "https://github.com/salute-developers/old"}]
+        _, maybe, _, _ = g.gigaam({}, "2026-12-20")
+        self.assertEqual([("/new" in m, "/old" in m) for m in maybe], [(True, False)])
 
     def test_limits(self):
         long = [item(title="я" * 60, text="я" * 220, why="я" * 110, url=f"https://a.ru/{i}") for i in range(3)]

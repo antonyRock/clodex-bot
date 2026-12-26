@@ -5,7 +5,7 @@
 Сначала скрипт сам спрашивает Hugging Face (новые модели с русским) и GitHub (выпуски нужных проектов):
 обычный поиск такие новинки пропускает. Потом Claude (sonnet, по подписке) только с WebSearch и WebFetch
 проверяет их, ищет остальное и отсеивает лишнее: файлов не видит, команд не запускает.
-GigaAM — отдельно: скрипт сам сверяет файлы моделей на странице Сбера (Hugging Face) и правки в коде на GitHub.
+Сбер — отдельно: скрипт сам сверяет файлы всех речевых моделей на его странице (Hugging Face) и правки в коде GigaAM.
 Новая модель, новые файлы старой или выпуск в коде — сообщение уходит всегда, даже если Claude промолчал или не ответил.
 Находки помнит 120 дней (golos_news_state.json) — повторов нет, из них же собирается воскресный итог.
 Поиск не сработал — молчит один день, на второй подряд пишет о сбое.
@@ -25,10 +25,12 @@ LOOKBACK_DAYS = 7      # смотрим неделю назад: о модели
 FIRST_DAYS = 30        # первый запуск — за месяц
 MAX_ITEMS = 3          # больше трёх находок в день не шлём
 REPOS = ["snakers4/silero-models", "salute-developers/GigaAM", "alphacep/vosk-tts", "kyutai-labs/pocket-tts",
-         "Den4ikAI/ruaccent", "supertone-inc/supertonic", "Blaizzy/mlx-audio", "k2-fsa/sherpa-onnx"]
+         "Den4ikAI/ruaccent", "supertone-inc/supertonic", "salute-developers/giga-edge-sdk", "salute-developers/giga-edge-enhance",
+         "Blaizzy/mlx-audio", "k2-fsa/sherpa-onnx"]
 GIGAAM_REPO = "salute-developers/GigaAM"   # выпусков (releases) там не оформляют — смотрим правки
 SBER = "ai-sage"                             # страница Сбера на Hugging Face
 SPEECH = {"automatic-speech-recognition", "text-to-speech", "audio-to-audio"}
+SPEECH_NAME = re.compile(r"giga(am|edge)|audio|omni|tts|voice|speech", re.I)   # тег бывает не тот — смотрим и имя
 WEIGHTS = (".safetensors", ".onnx", ".weights", ".data", ".bin", ".pt", ".ckpt", ".gguf")
 RELEASE = re.compile(r"\bGigaAM[ -]?(v\d|Multilingual)", re.I)   # так Сбер подписывает правку с новой моделью
 TOPICS = {"tts": "🗣 Голос", "stt": "👂 Распознавание", "text": "✍️ Разговорный текст"}
@@ -50,7 +52,7 @@ Shtorm-PocketTTS-RU v2, Supertonic 3, mat-tts-v2, vosk-tts 0.9, tiny-voca-ru. Н
 Свежее на Hugging Face и GitHub за период (собрано программой, не проверено; большинство — мусор и перезаливки):
 {fresh}
 
-Обновления GigaAM (замечены программой по файлам и коду, это главное распознавание в его программах):
+Обновления речевых моделей Сбера (замечены программой по файлам и коду; GigaAM — главное распознавание в его программах):
 {must}
 Если здесь есть пункты — о каждом напиши находку, даже если она кажется мелкой или ссылка уже была: открой страницу,
 объясни, что изменилось и стоит ли обновляться. В url — ровно та ссылка, что дана. Не понял, что изменилось, —
@@ -136,31 +138,33 @@ def signature(model):
 
 
 def gigaam(st, since):
-    """Что нового у GigaAM с прошлой проверки. must — писать обязательно, maybe — на усмотрение Claude,
+    """Что нового у речевых моделей Сбера с прошлой проверки. must — писать обязательно, maybe — на усмотрение Claude,
     marks — отметки, которые запомнить после отправки. Первая проверка только запоминает, что уже есть."""
     old = st.get("gigaam") or {}
-    marks = {"models": dict(old.get("models", {})), "commit": old.get("commit", ""), "fails": 0}
+    marks = {"models": dict(old.get("models", {})), "commit": old.get("commit", ""), "fails": 0,
+             "speech": old.get("speech", False)}
     must, maybe, failed = [], [], []
     try:
         for m in get_json(f"https://huggingface.co/api/models?author={SBER}&sort=lastModified&direction=-1"
                           "&limit=100&full=true"):
             name, url = m["id"].split("/")[-1], f"https://huggingface.co/{m['id']}"
-            if not name.lower().startswith("gigaam"):
-                if m.get("pipeline_tag") in SPEECH and m.get("lastModified", "")[:10] >= since:
-                    maybe.append(f"  - Сбер, другая речевая модель: {url} (обновлена {m['lastModified'][:10]})")
-                continue
+            if m.get("pipeline_tag") not in SPEECH and not SPEECH_NAME.search(name):
+                continue                       # GigaChat, эмбеддинги — не про голос
+            known = old.get("speech") or name.lower().startswith("gigaam")   # раньше следили только за GigaAM
             was = marks["models"].get(m["id"])
             if was and was["sha"] == m["sha"]:
                 continue
             files = signature(m["id"])
             if not files:
                 continue                       # страницу завели, модель ещё не залили — подождём
-            if "models" in old and (not was or was["files"] != files):
+            if "models" in old and known and (not was or was["files"] != files):
                 if len(must) == MAX_ITEMS:
                     continue                   # не влезло — без отметки, придёт завтра
                 must.append({"url": url, "title": f"{name}: " + ("обновились файлы модели" if was else "новая модель"),
-                             "source": "Hugging Face, Сбер"})
+                             "source": "Hugging Face, Сбер",
+                             "topic": "stt" if m.get("pipeline_tag") == "automatic-speech-recognition" else "tts"})
             marks["models"][m["id"]] = {"sha": m["sha"], "files": files}
+        marks["speech"] = True
     except Exception as ex:
         failed.append("Hugging Face")
         if "models" not in old:
@@ -181,6 +185,9 @@ def gigaam(st, since):
                              "title": "GigaAM: " + releases[0]["commit"]["message"].splitlines()[0][:70]})
             maybe += [f"  - правка в коде GigaAM: {c['html_url']} — {c['commit']['message'].splitlines()[0][:120]}"
                       for c in new if not (must and c["html_url"] == must[0]["url"])]
+        for repo in get_json(f"https://api.github.com/orgs/{GIGAAM_REPO.split('/')[0]}/repos?sort=created&per_page=10"):
+            if repo["created_at"][:10] >= since:
+                maybe.append(f"  - новый проект Сбера: {repo['html_url']} — {repo.get('description') or 'без описания'}")
     except Exception as ex:
         failed.append("GitHub")
         print("GigaAM, GitHub:", type(ex).__name__, ex)
@@ -192,7 +199,7 @@ def gigaam(st, since):
 def cover(items, must):
     """О каждом обновлении GigaAM в выпуске есть карточка: не написал Claude — простая от скрипта."""
     have = {norm(i["url"]) for i in items}
-    return items + [{"topic": "stt", "title": m["title"], "text": "Сбер выложил обновление. Подробно разобрать его сейчас "
+    return items + [{"topic": m.get("topic", "stt"), "title": m["title"], "text": "Сбер выложил обновление. Подробно разобрать его сейчас "
                      "не получилось, что изменилось — на странице.", "verdict": "wait", "why": "сначала сравнить с нынешней версией",
                      "source": m["source"], "url": m["url"], "must": True} for m in must if norm(m["url"]) not in have]
 
@@ -306,7 +313,7 @@ def main():
         return 0
     since = (date.today() - timedelta(days=LOOKBACK_DAYS)).isoformat()
     must, maybe, marks, failed = gigaam(st, since)
-    print("GigaAM:", "; ".join(m["title"] for m in must) or "без обновлений",
+    print("Сбер:", "; ".join(m["title"] for m in must) or "без обновлений",
           f"(не ответили: {', '.join(failed)})" if failed else "")
     items, err = None, ""
     for attempt in range(2):
@@ -339,7 +346,7 @@ def main():
     if items:
         st["items"] += [dict(it, d=date.today().isoformat()) for it in items]
     if marks["fails"] == 2:
-        send(f"⚠️ GigaAM второй день не проверить: не отвечает {' и '.join(failed)}. Завтра попробую снова.", html_mode=False)
+        send(f"⚠️ Речевые модели Сбера второй день не проверить: не отвечает {' и '.join(failed)}. Завтра попробую снова.", html_mode=False)
     if not asked and st["fails"] == 2:
         send("⚠️ Новости о голосе второй день не собираются — поиск не отвечает. Завтра попробую снова.", html_mode=False)
     if sunday:                      # воскресные находки входят в итог, отдельно не шлём
