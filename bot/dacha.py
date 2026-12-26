@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Отопление на даче: отчёт и режимы реле Sonoff через облако eWeLink. Без ИИ, лимиты Claude не тратит.
+
+  dacha.py report            — отчёт по своему дому: температура по комнатам, что греет, бойлер, связь
+  dacha.py report все        — отчёт по всем домам аккаунта (только чтение)
+  dacha.py mode зимний       — все реле: включать ниже 5, выключать выше 7 °C; бойлер выключить
+  dacha.py mode комфорт      — 22 / 24 °C; бойлер включить
+  dacha.py mode прогрев      — 26 / 27 °C; бойлер включить
+  dacha.py mode <режим> проба — показать, что изменится, ничего не меняя
+
+Режимы — только дом EWL_HOME: реле THR316D/THR320D (тип 181) и розетка EWL_BOILER. Другие розетки (интернет, свет) не трогает.
+Границы хранит само реле: защита от мороза работает и без интернета. После записи всё перечитывается и сверяется.
+Настройки — /root/.config/ewelink.env (600): EWL_LOGIN, EWL_PASS, EWL_COUNTRY=+7, EWL_HOME, EWL_BOILER. Ключ входа — рядом, .token.
+Облако пускает один вход на приложение: вход с другого компьютера гасит ключ — тогда скрипт входит заново сам."""
+import base64, copy, fcntl, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ewelink_sign import APPID, REGIONS, sign
+
+CONF = os.environ.get("EWL_CONF") or "/root/.config/ewelink.env"
+MODES = {"зимний": (5.0, 7.0, "off"), "комфорт": (22.0, 24.0, "on"), "прогрев": (26.0, 27.0, "on")}
+PAUSE = 0.6   # облако просит не чаще раза в 0,5 с
+
+
+class Err(Exception):
+    pass
+
+
+class Relogin(Exception):
+    pass
+
+
+def conf():
+    out = {"EWL_COUNTRY": "+7", "EWL_BOILER": "Бойлер"}
+    try:
+        with open(CONF, encoding="utf-8") as f:
+            for line in f:
+                k, eq, v = line.strip().partition("=")
+                if eq and not k.startswith("#"):
+                    out[k.strip()] = v.strip().strip('"')
+    except OSError:
+        raise Err("Нет настроек входа в eWeLink на сервере.")
+    miss = [k for k in ("EWL_LOGIN", "EWL_PASS", "EWL_HOME") if not out.get(k)]
+    if miss:
+        raise Err("В настройках eWeLink не хватает: " + ", ".join(miss))
+    return out
+
+
+def http(url, data=None, headers=None):
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=15).read())
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise Relogin()
+        raise Err("Облако eWeLink: превышен лимит запросов." if e.code == 403 else f"Облако eWeLink ответило {e.code}.")
+    except (OSError, ValueError) as e:
+        raise Err(f"Облако eWeLink не отвечает ({type(e).__name__}).")
+
+
+class Cloud:
+    def __init__(self):
+        self.c = conf()
+        self.file = CONF + ".token"
+        self.token = ""
+        try:
+            with open(self.file) as f:
+                self.region, self.token = json.load(f)["token"].split(":", 1)
+        except (OSError, ValueError, KeyError):
+            self.region = REGIONS[self.c["EWL_COUNTRY"]][1]
+
+    def url(self, path):
+        return f"https://{self.region}-apia.coolkit.c{'n' if self.region == 'cn' else 'c'}{path}"
+
+    def login(self):
+        body = json.dumps({"password": self.c["EWL_PASS"], "countryCode": self.c["EWL_COUNTRY"], "email": self.c["EWL_LOGIN"]}).encode()
+        h = {"Authorization": "Sign " + base64.b64encode(sign(body)).decode(), "X-CK-Appid": APPID}
+        for _ in range(2):
+            r = http(self.url("/v2/user/login"), body, h)
+            if r.get("error") != 10004:   # 10004 — аккаунт в другом регионе
+                break
+            self.region = r["data"]["region"]
+        if r.get("error"):
+            raise Err("eWeLink не пустил: проверить почту и пароль в доступах.")
+        self.token = r["data"]["at"]
+        fd = os.open(self.file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"token": f"{self.region}:{self.token}"}, f)
+
+    def call(self, path, data=None):
+        for attempt in (0, 1):
+            if not self.token:
+                self.login()
+            try:
+                r = http(self.url(path), None if data is None else json.dumps(data).encode(), {"Authorization": "Bearer " + self.token})
+                if r.get("error") in (401, 406):
+                    raise Relogin()
+                return r
+            except Relogin:
+                self.token = ""
+        raise Err("eWeLink снова просит войти: кто-то одновременно входит в тот же аккаунт. Повтори через минуту.")
+
+    def homes(self):
+        """{название дома: [устройства]}"""
+        r = self.call("/v2/family")
+        if r.get("error"):
+            raise Err(f"eWeLink не отдал список домов (код {r['error']}).")
+        out = {}
+        for h in r["data"]["familyList"]:
+            t = self.call("/v2/device/thing?" + urllib.parse.urlencode({"num": 0, "familyid": h["id"]}))
+            if t.get("error"):
+                raise Err(f"eWeLink не отдал устройства дома (код {t['error']}).")
+            out[h["name"]] = [i["itemData"] for i in t["data"]["thingList"] if "deviceid" in i["itemData"]]
+        return out
+
+    def set(self, did, params):
+        time.sleep(PAUSE)
+        return self.call("/v2/device/thing/status", {"type": 1, "id": did, "params": params}).get("error")
+
+
+def kind(d):
+    return (d.get("extra") or {}).get("uiid")
+
+
+def num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def limits(d):
+    """(включать ниже, выключать выше, включено ли «Авто») или None — программы на обогрев нет либо она не одна."""
+    p = d.get("params") or {}
+    if kind(d) == 181:
+        ac, on, lo, hi = p.get("autoControl") or [], p.get("autoControlEnabled") == 1, "low", "high"
+        if len(ac) != 1 or ac[0].get("deviceType") != "temperature":
+            return None
+        t = ac[0].get("targets") or []
+    else:
+        t, lo, hi = p.get("targets") or [], "targetLow", "targetHigh"
+        on = p.get("mainSwitch") == "on" and p.get("deviceType") == "temperature"
+    a = {k: (num(x[k]), (x.get("reaction") or {}).get("switch")) for x in t for k in (lo, hi) if k in x}
+    if len(a) != 2 or a[lo][1] != "on" or a[hi][1] != "off" or None in (a[lo][0], a[hi][0]):
+        return None
+    return a[lo][0], a[hi][0], on
+
+
+def heaters(devs):
+    return sorted((d for d in devs if kind(d) in (15, 181)), key=lambda d: d.get("name") or "")
+
+
+def boiler(devs, name):
+    return next((d for d in devs if kind(d) == 190 and (d.get("name") or "").lower() == name.lower()), None)
+
+
+def outlet(d):
+    s = (d.get("params") or {}).get("switches") or [{}]
+    return s[0].get("switch")
+
+
+def g(x):
+    return f"{x:g}".replace(".", ",")
+
+
+def mode_of(hs):
+    ls = {limits(d) for d in hs}
+    if len(ls) == 1 and None not in ls:
+        lo, hi, on = ls.pop()
+        for name, m in MODES.items():
+            if on and (lo, hi) == m[:2]:
+                return name.capitalize()
+    return ""
+
+
+def report(home, devs, boiler_name):
+    hs, out = heaters(devs), [f"🏠 **{home}**"]
+    live = [d for d in devs if d.get("online")]
+    if devs and not live:
+        return "\n".join(out + ["❌ Ни одно устройство не в сети: в доме нет интернета или света. Реле держат последние границы сами."])
+    out.append(f"📶 Связь есть: в сети {len(live)} из {len(devs)} устройств")
+    if hs:
+        out.append(f"🎛 Режим: {mode_of(hs) or 'разный или не задан'}")
+        out.append(f"🔥 Греют: {sum(1 for d in hs if d.get('online') and d['params'].get('switch') == 'on')} из {len(hs)}")
+    b = boiler(devs, boiler_name)
+    if b:
+        out.append("🚿 Бойлер: " + ("⚠️ не в сети" if not b.get("online") else "включён" if outlet(b) == "on" else "выключен"))
+    if hs:
+        out.append("")
+    off = []
+    for d in hs:
+        p, l, t = d["params"], limits(d), num(d["params"].get("currentTemperature"))
+        temp = "— °C" if t is None else f"{g(t)} °C"
+        if not d.get("online"):
+            out.append(f"⚠️ {d.get('name')} — не в сети, последнее {temp}")
+        else:
+            out.append(f"{'🔥' if p.get('switch') == 'on' else '⚪️'} {d.get('name')} — {temp}" + (f" ({g(l[0])}–{g(l[1])})" if l and l[2] else ""))
+        if not l or not l[2]:
+            off.append(d.get("name"))
+    if off:
+        out += ["", "⚠️ «Авто» выключено, защиты от мороза нет: " + (", ".join(off) if len(off) < len(hs) else "все реле")]
+    return "\n".join(out)
+
+
+def matches(d, m):
+    l = limits(d)
+    return bool(l) and l == (m[0], m[1], True)
+
+
+def program(d, m):
+    """Та же программа реле с новыми границами: дни и часы не меняются, вид числа (строка или число) — тоже."""
+    ac = copy.deepcopy(d["params"]["autoControl"])
+    for x in ac[0]["targets"]:
+        k, v = ("low", m[0]) if "low" in x else ("high", m[1])
+        x[k] = f"{v:.1f}" if isinstance(x[k], str) else v
+    return ac
+
+
+def set_mode(cl, name, dry=False):
+    m, home = MODES[name], cl.c["EWL_HOME"]
+    devs = cl.homes().get(home)
+    if devs is None:
+        raise Err(f"В eWeLink нет дома «{home}».")
+    hs = [d for d in heaters(devs) if kind(d) == 181]
+    if not hs:
+        raise Err(f"В доме «{home}» не нашёл реле отопления.")
+    b, bad = boiler(devs, cl.c["EWL_BOILER"]), {}
+    if dry:
+        out = [f"Проба, ничего не меняю. Режим «{name.capitalize()}»: {g(m[0])}–{g(m[1])} °C, бойлер {'включить' if m[2] == 'on' else 'выключить'}"]
+        for d in hs:
+            l = limits(d)
+            out.append(f"• {d['name']}: " + ("не в сети" if not d.get("online") else "своя программа, не трону" if not l
+                       else "уже так" if matches(d, m) else f"{g(l[0])}–{g(l[1])}, «Авто» {'включено' if l[2] else 'выключено'} → {g(m[0])}–{g(m[1])}, включено"))
+        out.append("• Бойлер: " + ("не нашёл" if not b else "не в сети" if not b.get("online") else "уже так" if outlet(b) == m[2] else "переключу"))
+        return "\n".join(out), True
+    for _ in (0, 1):   # вторая попытка — только для тех, у кого не сошлось
+        for d in hs:
+            if not d.get("online"):
+                bad[d["deviceid"]] = "не в сети"
+            elif not limits(d):
+                bad[d["deviceid"]] = "своя программа «Авто», не трогал"
+            elif not matches(d, m):
+                e = cl.set(d["deviceid"], {"autoControl": program(d, m), "autoControlEnabled": 1})
+                bad[d["deviceid"]] = f"не приняло (код {e})" if e else "не подтвердило"
+        if b and b.get("online") and outlet(b) != m[2]:
+            cl.set(b["deviceid"], {"switches": [{"switch": m[2], "outlet": 0}]})
+        time.sleep(4 * (PAUSE > 0))
+        devs = cl.homes()[home]
+        hs, b = [d for d in heaters(devs) if kind(d) == 181], boiler(devs, cl.c["EWL_BOILER"])
+        for d in hs:
+            if matches(d, m):
+                bad.pop(d["deviceid"], None)
+        if not [v for v in bad.values() if v.startswith("не п")] and (not b or not b.get("online") or outlet(b) == m[2]):
+            break
+    done = sum(matches(d, m) for d in hs)
+    out = [f"{'✅' if done == len(hs) else '⚠️'} **Режим «{name.capitalize()}»: {done} из {len(hs)} реле** — включать ниже {g(m[0])}, выключать выше {g(m[1])} °C"]
+    out += [f"⚠️ {d['name']} — {bad.get(d['deviceid'], 'не подтвердило')}" for d in hs if not matches(d, m)]
+    b_ok = bool(b) and b.get("online") and outlet(b) == m[2]
+    out.append(f"🚿 Бойлер {'включён' if m[2] == 'on' else 'выключен'}" if b_ok else "⚠️ Бойлер не переключился" + ("" if b and b.get("online") else ": не в сети" if b else ": не нашёл розетку"))
+    return "\n".join(out + ["", report(home, devs, cl.c["EWL_BOILER"])]), done == len(hs) and b_ok
+
+
+def main(a):
+    a = [x.lower().strip("«»\"") for x in a]
+    if a and a[0] == "report" and a[1:] in ([], ["все"]):
+        cl = Cloud()
+        homes = cl.homes()
+        if a[1:] == [] and cl.c["EWL_HOME"] not in homes:
+            raise Err(f"В eWeLink нет дома «{cl.c['EWL_HOME']}».")
+        names = list(homes) if a[1:] else [cl.c["EWL_HOME"]]
+        print("\n\n".join(report(n, homes[n], cl.c["EWL_BOILER"]) for n in names))
+        return 0
+    if len(a) in (2, 3) and a[0] == "mode" and a[1] in MODES and a[2:] in ([], ["проба"]):
+        cl = Cloud()
+        with open(CONF + ".lock", "w") as f:   # два режима сразу не выставляем
+            fcntl.flock(f, fcntl.LOCK_EX)
+            text, ok = set_mode(cl, a[1], bool(a[2:]))
+        print(text)
+        return 0 if ok else 1
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Err as e:
+        print(f"❌ {e}")
+        sys.exit(1)
