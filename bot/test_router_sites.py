@@ -69,7 +69,7 @@ eq(ra.watched_macs(), {NEW: "Laptop"}, "телевизор не слушаем")
 # --- запросы: журнал, одно сообщение за 30 минут ---
 ra.sniff["macs"] = {NEW: "Laptop"}
 now = int(time.time())
-b = now - 40 * 60
+b = (now - 39 * 60) // 60 * 60   # с начала минуты: иначе запросы b и b+20 с попадали в разные минуты
 ra.on_query(b, NEW, "www.youtube.com")
 ra.on_query(b + 10, NEW, "www.youtube.com")             # повтор через 10 с — не пишем
 ra.on_query(b + 20, NEW, "rr1---sn-x.googlevideo.com")   # YouTube через 20 с — без второго сообщения
