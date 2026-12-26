@@ -21,10 +21,30 @@ class T(unittest.TestCase):
         g.STATE = os.path.join(self.dir, "s.json")
         self.sent = []
         self.patches = [mock.patch.object(g, "send", lambda t, html_mode=True: self.sent.append(t) or {"ok": True}),
-                        mock.patch.object(g, "link_ok", lambda u: True), mock.patch.object(sys, "argv", ["x"])]
+                        mock.patch.object(g, "link_ok", lambda u: True),
+                        mock.patch.object(g, "get_json", self.net), mock.patch.object(sys, "argv", ["x"])]
         for p in self.patches:
             p.start()
         self.addCleanup(mock.patch.stopall)
+
+        self.models = {"GigaAM-v4": {"model.safetensors": "1", "README.md": "1"}}
+        self.commits = [("c1", "Fx: onnx")]
+        self.down = ""
+
+    def net(self, url):
+        """Вместо Hugging Face и GitHub: self.models — файлы моделей, self.commits — правки, новые первыми."""
+        if self.down and self.down in url:
+            raise OSError("нет сети")
+        if "author=" in url:
+            return [{"id": "ai-sage/" + n, "sha": json.dumps(f), "pipeline_tag": "automatic-speech-recognition",
+                     "lastModified": "2026-12-25T00:00:00Z"} for n, f in self.models.items()]
+        if "?blobs" in url:
+            files = self.models[url.split("?")[0].split("/")[-1]]
+            return {"siblings": [{"rfilename": n, "blobId": b} for n, b in files.items()]}
+        if "/commits" in url:
+            return [{"sha": s, "html_url": "https://github.com/x/commit/" + s, "commit": {"message": m}}
+                    for s, m in self.commits]
+        return []
 
     def day(self, weekday, answer):
         class D(date):
@@ -34,7 +54,7 @@ class T(unittest.TestCase):
                 return cls(t.year, t.month, t.day)
         ask = mock.Mock(side_effect=answer) if isinstance(answer, Exception) else mock.Mock(return_value=answer)
         with mock.patch.object(g, "date", D), mock.patch.object(g, "ask", ask), \
-                mock.patch.object(g, "clean", lambda i, st, check=None: REAL_CLEAN(i, st, lambda u: True)):
+                mock.patch.object(g, "clean", lambda i, st, check=None, must=(): REAL_CLEAN(i, st, lambda u: True, must)):
             return g.main()
 
     def test_nothing_is_silent(self):
@@ -89,6 +109,80 @@ class T(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.day(0, [item()])
         self.assertEqual(open(g.STATE).read(), "{битый")
+
+    HF = "https://huggingface.co/ai-sage/"
+
+    def test_gigaam_first_run_only_remembers(self):
+        self.day(0, [])
+        self.assertEqual(self.sent, [])
+        self.assertIn("ai-sage/GigaAM-v4", json.load(open(g.STATE, encoding="utf-8"))["gigaam"]["models"])
+
+    def test_gigaam_new_model_sent_without_claude(self):
+        self.day(0, [])
+        self.models["GigaAM-v5"] = {"model.safetensors": "1"}
+        self.day(1, [])                                   # Claude промолчал
+        self.assertIn("GigaAM-v5: новая модель", self.sent[0])
+        self.day(2, [])
+        self.assertEqual(len(self.sent), 1)               # второй раз не пишем
+        self.models["GigaAM-v6"] = {"model.safetensors": "1"}
+        self.day(3, RuntimeError("claude"))               # Claude упал
+        self.assertIn("GigaAM-v6", self.sent[1])
+
+    def test_gigaam_old_model_updated(self):
+        self.day(0, [])
+        self.models["GigaAM-v4"]["README.md"] = "2"       # поправили описание — не новость
+        self.day(1, [])
+        self.assertEqual(self.sent, [])
+        for d, blob in ((2, "2"), (3, "3")):              # файлы обновились дважды, ссылка та же — оба раза пишем
+            self.models["GigaAM-v4"]["model.safetensors"] = blob
+            self.day(d, [item(topic="stt", title="Разбор Claude", url=self.HF + "GigaAM-v4")])
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("Разбор Claude", self.sent[1])
+        self.assertNotIn("обновились файлы", self.sent[1])
+
+    def test_gigaam_waits_for_weights(self):
+        self.day(0, [])
+        self.models["GigaAM-v5"] = {"README.md": "1"}
+        self.day(1, [])
+        self.assertEqual(self.sent, [])
+        self.models["GigaAM-v5"]["model.safetensors"] = "1"
+        self.day(2, [])
+        self.assertIn("GigaAM-v5", self.sent[0])
+
+    def test_gigaam_commits(self):
+        self.day(0, [])
+        self.commits.insert(0, ("c2", "Fine-tuning (#105)"))
+        must, maybe, _, _ = g.gigaam(g.load_state(), "2026-12-20")
+        self.assertEqual([len(must), sum("c2" in m for m in maybe)], [0, 1])
+        self.commits.insert(0, ("c3", "Add GigaAM-v5 (ru-en)"))
+        self.day(1, [])
+        self.assertIn("commit/c3", self.sent[0])
+        self.day(2, [])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_gigaam_source_down(self):
+        self.down = "huggingface.co/api/models?author"
+        self.day(0, [])                                   # первая сверка сорвалась
+        self.day(1, [])
+        self.assertEqual(sum("второй день не проверить" in t for t in self.sent), 1)
+        self.down = ""
+        self.day(2, [])                                   # заработало — старые модели новыми не считаем
+        self.assertEqual(len(self.sent), 1)
+
+    def test_gigaam_first_and_full_on_sunday(self):
+        self.day(5, [item(url=f"https://a.ru/{i}") for i in range(3)])
+        self.models["GigaAM-v5"] = {"model.safetensors": "1"}
+        self.day(6, [])
+        self.assertIn("🟡 Ждать", self.sent[1])
+        self.assertLess(self.sent[1].index("GigaAM-v5"), self.sent[1].index("Голос &lt;X&gt;"))
+
+    def test_gigaam_four_at_once_none_lost(self):
+        self.day(0, [])
+        for i in range(5, 9):
+            self.models[f"GigaAM-v{i}"] = {"model.safetensors": "1"}
+        self.day(1, [])
+        self.day(2, [])
+        self.assertEqual([t.count("новая модель") for t in self.sent], [3, 1])
 
     def test_limits(self):
         long = [item(title="я" * 60, text="я" * 220, why="я" * 110, url=f"https://a.ru/{i}") for i in range(3)]

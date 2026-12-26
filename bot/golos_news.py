@@ -5,11 +5,13 @@
 Сначала скрипт сам спрашивает Hugging Face (новые модели с русским) и GitHub (выпуски нужных проектов):
 обычный поиск такие новинки пропускает. Потом Claude (sonnet, по подписке) только с WebSearch и WebFetch
 проверяет их, ищет остальное и отсеивает лишнее: файлов не видит, команд не запускает.
+GigaAM — отдельно: скрипт сам сверяет файлы моделей на странице Сбера (Hugging Face) и правки в коде на GitHub.
+Новая модель, новые файлы старой или выпуск в коде — сообщение уходит всегда, даже если Claude промолчал или не ответил.
 Находки помнит 120 дней (golos_news_state.json) — повторов нет, из них же собирается воскресный итог.
 Поиск не сработал — молчит один день, на второй подряд пишет о сбое.
 Запуск: golos_news.py — как по таймеру; print — показать, ничего не отправлять и не запоминать;
 preview — прислать черновик в Telegram, не запоминать; week — показать воскресный итог."""
-import html, json, os, re, subprocess, sys, urllib.request
+import hashlib, html, json, os, re, subprocess, sys, urllib.request
 from datetime import date, datetime, timedelta
 
 sys.path.insert(0, "/root/tg-bot")
@@ -24,6 +26,11 @@ FIRST_DAYS = 30        # первый запуск — за месяц
 MAX_ITEMS = 3          # больше трёх находок в день не шлём
 REPOS = ["snakers4/silero-models", "salute-developers/GigaAM", "alphacep/vosk-tts", "kyutai-labs/pocket-tts",
          "Den4ikAI/ruaccent", "supertone-inc/supertonic", "Blaizzy/mlx-audio", "k2-fsa/sherpa-onnx"]
+GIGAAM_REPO = "salute-developers/GigaAM"   # выпусков (releases) там не оформляют — смотрим правки
+SBER = "ai-sage"                             # страница Сбера на Hugging Face
+SPEECH = {"automatic-speech-recognition", "text-to-speech", "audio-to-audio"}
+WEIGHTS = (".safetensors", ".onnx", ".weights", ".data", ".bin", ".pt", ".ckpt", ".gguf")
+RELEASE = re.compile(r"\bGigaAM[ -]?(v\d|Multilingual)", re.I)   # так Сбер подписывает правку с новой моделью
 TOPICS = {"tts": "🗣 Голос", "stt": "👂 Распознавание", "text": "✍️ Разговорный текст"}
 VERDICTS = {"try": "🟢 Пробовать", "wait": "🟡 Ждать"}
 
@@ -42,6 +49,12 @@ Shtorm-PocketTTS-RU v2, Supertonic 3, mat-tts-v2, vosk-tts 0.9, tiny-voca-ru. Н
 
 Свежее на Hugging Face и GitHub за период (собрано программой, не проверено; большинство — мусор и перезаливки):
 {fresh}
+
+Обновления GigaAM (замечены программой по файлам и коду, это главное распознавание в его программах):
+{must}
+Если здесь есть пункты — о каждом напиши находку, даже если она кажется мелкой или ссылка уже была: открой страницу,
+объясни, что изменилось и стоит ли обновляться. В url — ровно та ссылка, что дана. Не понял, что изменилось, —
+так и напиши, verdict "wait". Эти пункты в пустой список не превращай.
 
 Как работать:
 - Проверь из этого списка похожее на дело: открой карточку модели или страницу выпуска. Потом сделай 3–5 поисков:
@@ -112,12 +125,85 @@ def fresh(since):
     return out
 
 
-def ask(st):
+def signature(model):
+    """Отпечаток файлов модели без описания (README) — меняется, только когда обновили саму модель. Весов ещё нет — None."""
+    info = get_json(f"https://huggingface.co/api/models/{model}?blobs=true")
+    files = sorted(f"{f['rfilename']} {f.get('blobId')}" for f in info.get("siblings", [])
+                   if not f["rfilename"].lower().endswith((".md", ".gitattributes")) and "LICENSE" not in f["rfilename"])
+    if not any(f.split(" ")[0].endswith(WEIGHTS) for f in files):
+        return None
+    return hashlib.sha256("\n".join(files).encode()).hexdigest()[:16]
+
+
+def gigaam(st, since):
+    """Что нового у GigaAM с прошлой проверки. must — писать обязательно, maybe — на усмотрение Claude,
+    marks — отметки, которые запомнить после отправки. Первая проверка только запоминает, что уже есть."""
+    old = st.get("gigaam") or {}
+    marks = {"models": dict(old.get("models", {})), "commit": old.get("commit", ""), "fails": 0}
+    must, maybe, failed = [], [], []
+    try:
+        for m in get_json(f"https://huggingface.co/api/models?author={SBER}&sort=lastModified&direction=-1"
+                          "&limit=100&full=true"):
+            name, url = m["id"].split("/")[-1], f"https://huggingface.co/{m['id']}"
+            if not name.lower().startswith("gigaam"):
+                if m.get("pipeline_tag") in SPEECH and m.get("lastModified", "")[:10] >= since:
+                    maybe.append(f"  - Сбер, другая речевая модель: {url} (обновлена {m['lastModified'][:10]})")
+                continue
+            was = marks["models"].get(m["id"])
+            if was and was["sha"] == m["sha"]:
+                continue
+            files = signature(m["id"])
+            if not files:
+                continue                       # страницу завели, модель ещё не залили — подождём
+            if "models" in old and (not was or was["files"] != files):
+                if len(must) == MAX_ITEMS:
+                    continue                   # не влезло — без отметки, придёт завтра
+                must.append({"url": url, "title": f"{name}: " + ("обновились файлы модели" if was else "новая модель"),
+                             "source": "Hugging Face, Сбер"})
+            marks["models"][m["id"]] = {"sha": m["sha"], "files": files}
+    except Exception as ex:
+        failed.append("Hugging Face")
+        if "models" not in old:
+            del marks["models"]                # первая сверка не дошла до конца — завтра запомним всё заново
+        print("GigaAM, Hugging Face:", type(ex).__name__, ex)
+    try:
+        rows = get_json(f"https://api.github.com/repos/{GIGAAM_REPO}/commits?per_page=30")
+        new = []
+        for c in rows:
+            if c["sha"] == old.get("commit"):
+                break
+            new.append(c)
+        marks["commit"] = rows[0]["sha"]
+        if old.get("commit"):
+            releases = [c for c in new if RELEASE.search(c["commit"]["message"])]
+            if releases and not must:          # модель на Hugging Face уже нашлась — второй раз о том же не пишем
+                must.append({"url": releases[0]["html_url"], "source": "GitHub, Сбер",
+                             "title": "GigaAM: " + releases[0]["commit"]["message"].splitlines()[0][:70]})
+            maybe += [f"  - правка в коде GigaAM: {c['html_url']} — {c['commit']['message'].splitlines()[0][:120]}"
+                      for c in new if not (must and c["html_url"] == must[0]["url"])]
+    except Exception as ex:
+        failed.append("GitHub")
+        print("GigaAM, GitHub:", type(ex).__name__, ex)
+    if failed:
+        marks["fails"] = old.get("fails", 0) + 1
+    return must, maybe, marks, failed
+
+
+def cover(items, must):
+    """О каждом обновлении GigaAM в выпуске есть карточка: не написал Claude — простая от скрипта."""
+    have = {norm(i["url"]) for i in items}
+    return items + [{"topic": "stt", "title": m["title"], "text": "Сбер выложил обновление. Подробно разобрать его сейчас "
+                     "не получилось, что изменилось — на странице.", "verdict": "wait", "why": "сначала сравнить с нынешней версией",
+                     "source": m["source"], "url": m["url"], "must": True} for m in must if norm(m["url"]) not in have]
+
+
+def ask(st, must=(), maybe=()):
     today = date.today()
     since = (today - timedelta(days=LOOKBACK_DAYS if st.get("last_ok") else FIRST_DAYS)).isoformat()
     seen = "\n".join(f"  - {r['d']}: {r['title']} {r['url']}" for r in st["items"]) or "  (пока ничего)"
     prompt = PROMPT.format(today=today.isoformat(), weekday=DAYS[today.weekday()], since=since, count=MAX_ITEMS,
-                           fresh="\n".join(fresh(since)) or "  (ничего)", seen=seen)
+                           fresh="\n".join(fresh(since) + list(maybe)) or "  (ничего)", seen=seen,
+                           must="\n".join(f"  - {m['title']}: {m['url']}" for m in must) or "  (нет)")
     env = {k: v for k, v in os.environ.items() if k not in ("TG_TOKEN", "MAIL_PASS", "YA_PASS")}
     os.makedirs(SANDBOX, exist_ok=True)
     p = subprocess.run([CLAUDE, "-p", "--model", "sonnet", "--output-format", "json",
@@ -143,13 +229,19 @@ def norm(url):
     return re.sub(r"^https?://(www\.)?|/+$", "", url.strip().lower())
 
 
-def clean(items, st, check=link_ok):
+def clean(items, st, check=link_ok, must=()):
     out, urls = [], {norm(r["url"]) for r in st["items"]}
+    wanted = {norm(m["url"]) for m in must}    # GigaAM: ссылка от скрипта, повтор разрешён — модель обновили
     for it in items:
         if not isinstance(it, dict) or not it.get("title") or not it.get("url"):
             continue
         if it.get("topic") not in TOPICS or it.get("verdict") not in VERDICTS:
             print("нет темы или вывода, пункт убран:", it.get("title"))
+            continue
+        if norm(it["url"]) in wanted:
+            wanted.discard(norm(it["url"]))
+            urls.add(norm(it["url"]))
+            out.append(dict(it, must=True))
             continue
         if norm(it["url"]) in urls or AGGREGATORS.search(it["url"]):
             print("повтор или агрегатор, пункт убран:", it["url"])
@@ -159,7 +251,7 @@ def clean(items, st, check=link_ok):
             continue
         urls.add(norm(it["url"]))
         out.append(it)
-    return sorted(out, key=lambda i: i["verdict"] != "try")[:MAX_ITEMS]
+    return sorted(out, key=lambda i: (not i.get("must"), i["verdict"] != "try"))[:MAX_ITEMS]
 
 
 def day_line():
@@ -190,8 +282,11 @@ def render_week(st):
     if not week:
         return head + "\n\nЗа неделю ничего стоящего не вышло."
     best = [r for r in week if r["verdict"] == "try"]
-    parts = [head] + [card(r) for r in best[:MAX_ITEMS]]
-    rest = [r for r in week if r not in best[:MAX_ITEMS]]
+    today = date.today().isoformat()           # GigaAM, найденная сегодня, отдельно не приходила — показать целиком
+    cards = ([r for r in week if r.get("must") and r["d"] == today] +
+             [r for r in best if not (r.get("must") and r["d"] == today)])[:MAX_ITEMS]
+    parts = [head] + [card(r) for r in cards]
+    rest = [r for r in week if r not in cards]
     if rest:
         parts.append("<b>Остальное</b>\n" + "\n".join(
             f'• <a href="{html.escape(r["url"], quote=True)}">{html.escape(r["title"])}</a>' for r in rest))
@@ -209,14 +304,22 @@ def main():
     if mode == "week":
         print(render_week(st))
         return 0
+    since = (date.today() - timedelta(days=LOOKBACK_DAYS)).isoformat()
+    must, maybe, marks, failed = gigaam(st, since)
+    print("GigaAM:", "; ".join(m["title"] for m in must) or "без обновлений",
+          f"(не ответили: {', '.join(failed)})" if failed else "")
     items, err = None, ""
     for attempt in range(2):
         try:
-            items = clean(ask(st), st)
+            items = clean(ask(st, must, maybe), st, must=must)
             break
         except Exception as ex:   # ответ не JSON, тайм-аут, сбой claude
             err = f"{type(ex).__name__}: {ex}"[:300]
             print("попытка", attempt + 1, "не удалась:", err)
+    asked = items is not None
+    if must:                        # о GigaAM пишем, даже если Claude не ответил или пропустил
+        items = cover(items or [], must)
+        items = sorted(items, key=lambda i: not i.get("must"))[:MAX_ITEMS]
     if mode in ("print", "preview"):
         text = "не получилось: " + err if items is None else render(items) if items else "Сегодня ничего стоящего."
         print(text)
@@ -225,21 +328,28 @@ def main():
         return 0 if items is not None else 1
 
     sunday = date.today().weekday() == 6
-    if items is None:
-        st["fails"] = st.get("fails", 0) + 1
-    else:
+    if asked:
         st["fails"], st["last_ok"] = 0, date.today().isoformat()
+    else:
+        st["fails"] = st.get("fails", 0) + 1
+    if asked or must:               # правки в коде Claude не увидел — отметки не двигаем, покажем завтра
+        st["gigaam"] = marks
+    else:
+        st["gigaam"] = dict(st.get("gigaam") or {}, fails=marks["fails"])
+    if items:
         st["items"] += [dict(it, d=date.today().isoformat()) for it in items]
-    if items is None and st["fails"] == 2:
+    if marks["fails"] == 2:
+        send(f"⚠️ GigaAM второй день не проверить: не отвечает {' и '.join(failed)}. Завтра попробую снова.", html_mode=False)
+    if not asked and st["fails"] == 2:
         send("⚠️ Новости о голосе второй день не собираются — поиск не отвечает. Завтра попробую снова.", html_mode=False)
     if sunday:                      # воскресные находки входят в итог, отдельно не шлём
         print("итог недели отправлен:", send(render_week(st)).get("ok"))
     elif items:
         print("отправлено:", send(render(items)).get("ok"))
     else:
-        print("находок нет" if items is not None else "сбой: " + err)
+        print("находок нет" if asked else "сбой: " + err)
     save_state(st)                  # после отправки: не ушло — завтра находка придёт снова
-    return 0 if items is not None else 1
+    return 0 if asked else 1
 
 
 if __name__ == "__main__":
