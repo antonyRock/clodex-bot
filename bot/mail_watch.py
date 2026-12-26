@@ -3,11 +3,14 @@
 и __YANDEX_MAIL__ (Яндекс; рассылки с List-Unsubscribe отсекаются без модели). Gmail: «Основные» и «Оповещения» (обе вкладки читает модель без отсева по отправителю, с 2026-11-13; «Промоакции» не читаются).
 Запуск: утренняя сводка 08:00 (collect) и mail-watch.timer 12, 15, 18, 21 (main, пишет сразу). Пишет в Telegram только о важном: нужно оплатить что-то из нашего списка,
 пишет живой человек, госорган или банк по делу (выписка, ответ на заявление; категория «bank» с 2026-11-08), пришёл ответ или автоответ по обращению пользователя (категория «case» с 2026-11-13). Письма не помечает прочитанными (BODY.PEEK).
-Классификацию делает Claude БЕЗ инструментов — текст писем не может ничего запустить или изменить."""
+Классификацию делает Claude БЕЗ инструментов — текст писем не может ничего запустить или изменить.
+С 2026-12-26 отобранное сначала проверяет агент (mail_check.py): решённое не присылаем, непонятное уточняем кнопками."""
 import email, imaplib, json, os, re, subprocess, urllib.parse, urllib.request
 from email.header import decode_header, make_header
 
 import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mail_check  # noqa: E402
 ACCOUNTS = [  # (ключ состояния, ящик, IMAP-сервер, логин, пароль)
     ("last_uid", "__GMAIL__", "imap.gmail.com", os.environ["MAIL_USER"], os.environ["MAIL_PASS"]),
 ]
@@ -63,8 +66,11 @@ def body_text(msg):
     return ""
 
 
-def send(text):
-    data = urllib.parse.urlencode({"chat_id": CHAT, "text": text[:4000], "disable_web_page_preview": "true"}).encode()
+def send(text, kb=None):
+    data = {"chat_id": CHAT, "text": text[:4000], "disable_web_page_preview": "true"}
+    if kb:
+        data["reply_markup"] = json.dumps(kb, ensure_ascii=False)
+    data = urllib.parse.urlencode(data).encode()
     urllib.request.urlopen(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data, timeout=30)
 
 
@@ -131,6 +137,53 @@ def fetch_new(st, key, box, host, user, pw, test=0):
     return items, bulk
 
 
+def ask(x, v):
+    """Вопрос проверяющего владельцу — отдельным сообщением с кнопками (нажатие разбирает bot.py)."""
+    send(mail_check.ask_text(x, v), mail_check.keyboard(x["id"]))
+
+
+def verify(important):
+    """Проверяющий агент: дополняет приговоры полем check. Сбой — письмо идёт владельцу как раньше."""
+    if not important:
+        return []
+    try:
+        mail_check.build_talks()
+        errors = mail_check.build_sent(ACCOUNTS)
+        letters = [{"id": mail_check.letter_id(it["msgid"], it["subject"], it["date"]), "date": it["date"], "from": it["from"],
+                    "subject": it["subject"], "summary": v.get("summary", ""), "msgid": it["msgid"],
+                    "body": re.sub(r"\s+", " ", it["body"]).strip()} for it, v in important]
+        got, errs = mail_check.check(letters)
+    except Exception as e:
+        return [f"Проверка писем: {e!r}"[:250]]
+    for (it, v), x in zip(important, letters):
+        v["check"] = got.get(x["id"])
+    return errors + errs
+
+
+def deliver(important):
+    """Сохранить всё, решённое запомнить для сводки, непонятное спросить. Возвращает то, что показать владельцу."""
+    known, fresh = mail_check.questions(), set()
+    for it, v in important:
+        if v.get("check"):
+            v["check"], new = mail_check.sort_question(v["check"], known)
+            if new:
+                fresh.add(id(v))
+    save(important)
+    show = []
+    for it, v in important:
+        c = v.get("check") or {}
+        if c.get("verdict") == "done":
+            mail_check.remember_closed([{"subject": it["subject"], "why": c["why"]}])
+        elif c.get("verdict") == "ask":
+            if id(v) not in fresh:
+                continue
+            ask({"id": mail_check.letter_id(it["msgid"], it["subject"], it["date"]), "from": it["from"], "subject": it["subject"],
+                 "summary": v.get("summary", "")}, c)
+        else:
+            show.append((it, v))
+    return show
+
+
 def collect():
     """Для утренней сводки (brief.py): новые важные письма без отправки в Telegram.
     Сохраняет их в 07_Важные письма и двигает состояние. Возвращает (важные, ошибки)."""
@@ -152,8 +205,9 @@ def collect():
         errors.append(f"Почтовый сторож: {e}"[:300])
         return [], errors
     important = [(it, verdicts[it["id"]]) for it in items if verdicts.get(it["id"], {}).get("kind") in ("pay", "person", "gov", "bank", "case")]
+    errors += verify(important)
     if important:
-        save(important)
+        important = deliver(important)
     json.dump(st, open(STATE, "w"))
     return important, errors
 
@@ -190,18 +244,34 @@ def main():
             v = verdicts.get(it["id"], {})
             print(v.get("kind", "?"), "|", it["from"][:40], "|", it["subject"][:60], "|", v.get("summary", "")[:100])
         return print("тест: писем", len(items), "отсечено рассылок", bulk, "важных", len(important))
+    found = len(important)
+    problems = verify(important)
     if important:
-        save(important)
+        important = deliver(important)
+    if important:
         lines = ["📬 Важное в почте", ""]
         two = len(ACCOUNTS) > 1
         for it, v in important:
             icon = {"pay": "💳", "gov": "🏛", "bank": "🏦", "case": "📨"}.get(v["kind"], "✉️")
+            if (v.get("check") or {}).get("verdict") == "info":
+                icon = "ℹ️ К сведению ·"
             where = f" [{it['box']}]" if two else ""
             lines.append(f"{icon} {it['from']}{where}\n«{it['subject']}»\n{v.get('summary', '')}\n")
         lines.append("Чтобы ответить, напишите мне: «ответь <кому>, что …».")
         send("\n".join(lines))
     json.dump(st, open(STATE, "w"))
-    print("проверено писем:", len(items), "отсечено рассылок:", bulk, "важных:", len(important))
+    print("проверено писем:", len(items), "отсечено рассылок:", bulk, "важных:", found, "показано:", len(important))
+    try:
+        if not found:   # выжимку уже собрал verify
+            mail_check.build_talks()
+            problems += mail_check.build_sent(ACCOUNTS)
+        n, errs = mail_check.recheck(ask)
+        print("перепроверено открытых:", n)
+        problems += errs
+    except Exception as e:
+        problems.append(f"Перепроверка писем: {e!r}"[:250])
+    for x in problems:
+        print("⚠️", x)
 
 
 SAVE_DIR = "__WORKDIR__/__ПАПКА_АГЕНТА__/07_Важные письма"
@@ -216,12 +286,12 @@ def save(important):
     with open(path, "a", encoding="utf-8") as f:
         if new:
             f.write(f"# Важные письма __GMAIL__ — {datetime.now():%Y-%m}\n\n"
-                    "Отбирает почтовый агент раз в день. Статус: «ждёт ответа» / «отвечено» / «оплачено».\n\n")
+                    "Отбирает почтовый агент раз в день. Статус: «ждёт ответа» / «уточнить» / «к сведению» / «решено …» / «неважно …» (проставляет проверяющий, кнопки и агент).\n\n")
         for it, v in important:
             kind = {"pay": "оплата", "gov": "госорган", "bank": "банк", "case": "обращение"}.get(v["kind"], "пишет человек")
             excerpt = re.sub(r"\s+", " ", it["body"]).strip()[:1200]
             f.write(f"## {it['subject']}\n- Дата: {it['date']}\n- От: {it['from']}\n- Ящик: {it.get('box', '')}\n- Тип: {kind}\n"
-                    f"- Суть: {v.get('summary', '')}\n- Статус: ждёт ответа\n- Message-ID: {it['msgid']}\n"
+                    f"- Суть: {v.get('summary', '')}\n- Статус: {mail_check.status_of(v.get('check'))}\n{mail_check.extra_lines(v.get('check'))}- Message-ID: {it['msgid']}\n"
                     f"- Текст (начало): {excerpt}\n\n")
 
 

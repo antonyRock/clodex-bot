@@ -14,6 +14,7 @@ import selfdeploy  # выкладка кода отложенной задачи
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 import batch
 import tgsend  # сообщения людям с аккаунта владельца: карточка и кнопка (tgsend.py рядом)
+import mail_check  # проверяющий почты: ответы на вопросы кнопками (mail_check.py рядом)
 import routerwatch  # «📺 … открыл YouTube» с кнопкой «🚫 Закрыть интернет» (routerwatch.py рядом)
 
 TOKEN = os.environ["TG_TOKEN"]
@@ -144,6 +145,8 @@ SYSTEM = (
     + DOCS_NOTE + shots.SYSTEM_NOTE + reminders.system_note() + daylist.system_note() + topics.SYSTEM_NOTE + selfdeploy.SYSTEM_NOTE + tgsend.SYSTEM_NOTE +
     "Почта пользователя __GMAIL__: важные письма за последние дни лежат в "
     "__ПАПКА_АГЕНТА__/07_Важные письма/ГГГГ-ММ.md (отправитель, тема, суть, Message-ID, начало текста). "
+    "Владелец говорит, что вопрос из письма решён или неактуален, — сразу поменяй строку «- Статус:» у всех писем на эту тему "
+    "на «решено ГГГГ-ММ-ДД (слова владельца)» или «неважно ГГГГ-ММ-ДД (слова владельца)». "
     "Отправка писем из бота РАБОТАЕТ (Gmail SMTP, проверено __ДАТА_ПОПОЛНЕНИЯ__). Не говори, что инструмента для почты нет, "
     "и не ставь задачу на Mac: единственный способ отправить письмо — блок ниже. Если пользователь просит написать, "
     "отправить или ответить на письмо — выведи блок ровно такого вида; бот покажет черновик и отправит его "
@@ -1654,6 +1657,20 @@ def fpv_button(chat, m, action, did):
     threading.Thread(target=run, daemon=True).start()
 
 
+def mail_button(chat, m, action, lid):
+    """Кнопки под вопросом проверяющего почты: «Решено», «Ещё нет», «Неважно» — статус письма в 07_Важные письма."""
+    text = mail_check.answer(action, lid)
+    if not text:
+        return
+    try:
+        api("editMessageReplyMarkup", {"chat_id": chat, "message_id": m.get("message_id")}, timeout=10)
+    except Exception as e:
+        log("mail markup", repr(e))
+    chatlog("я", "письмо: " + {"ok": "решено", "no": "ещё нет", "skip": "неважно"}[action])
+    chatlog("бот", text)
+    send(chat, text)
+
+
 def suggest_button(chat, msg, parts):
     """Кнопки под предложениями агента (suggest.py): «Сделай» — предложение уходит агенту бота в этой же теме;
     «Не надо» и «Позже» — только отметка, её агент предложений видит завтра. Ряд нажатого пункта убирается."""
@@ -1742,6 +1759,9 @@ def handle_callback(cb):
     elif data.startswith("fp:") and chat:
         parts = data.split(":")
         fpv_button(chat, cb.get("message") or {}, parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
+    elif data.startswith("ml:") and chat:
+        parts = data.split(":")
+        mail_button(chat, cb.get("message") or {}, parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
     elif data.startswith("mc:") and chat:
         mac_button(chat, cb.get("message") or {}, data.split(":")[1:])
     elif data.startswith("rw:") and chat:

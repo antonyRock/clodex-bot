@@ -10,4 +10,4 @@ EnvironmentFile=/root/.config/claude-token
 Environment=TG_ALLOWED=__TG_ID__
 Environment=HOME=/root
 ExecStart=/usr/bin/python3 /root/tg-bot/brief.py
-TimeoutStartSec=900
+TimeoutStartSec=1800

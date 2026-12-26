@@ -86,7 +86,11 @@ def mail():
     except Exception as e:
         return [], [f"Почта: не удалось проверить ({e!r})"[:300]]
     icons = {"pay": "💳", "gov": "🏛", "bank": "🏦", "case": "📨"}
-    return [f"{icons.get(v['kind'], '✉️')} {it['from'][:60]} — {v.get('summary', '')}" for it, v in important], errors
+    lines = [f"{icons.get(v['kind'], '✉️')} {it['from'][:60]} — {v.get('summary', '')}" for it, v in important]
+    closed = mail_watch.mail_check.take_closed()   # что проверяющий закрыл сам: ошибся — владелец заметит
+    if closed:
+        lines.append("☑️ Закрыл сам: " + "; ".join(f"«{c['subject'][:50]}» — {c['why'][:80]}" for c in closed[:8]))
+    return lines, errors
 
 
 PROMPT = """Ты составляешь утреннюю сводку для __ИМЯ_Р__ (__РОЛЬ__) в Telegram.
