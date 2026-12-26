@@ -131,6 +131,19 @@ class T(unittest.TestCase):
             D.main(["mode", "комфорт"])
         self.assertEqual(self.f.sets, [])
 
+    def test_own_limits_names_with_brackets(self):
+        """Имена комнат со скобками и пробелами («Туалет (2 этаж)») разбираются, кавычки в настройках не мешают."""
+        with open(self.conf, "a") as f:
+            f.write('EWL_HOME_COMFORT="Спальня=24-26, Туалет (2 этаж)=25-26,Туалет (М)=25-26"\n')
+        self.f.homes["Дом"] += [th("t2", "Туалет (2 этаж)", "23.7"), th("tm", "Туалет (м)", "23.8")]
+        code, text = self.run_("mode", "комфорт", "проба")
+        self.assertEqual(self.f.sets, [])   # проба ничего не меняет
+        self.run_("mode", "комфорт")
+        lim = {d["name"]: D.limits(d) for d in self.f.homes["Дом"] if d["deviceid"] in ("a", "b", "t2", "tm")}
+        self.assertEqual(lim, {"Кухня": (23, 24, True), "Спальня": (24, 26, True),
+                               "Туалет (2 этаж)": (25, 26, True), "Туалет (м)": (25, 26, True)})
+        self.assertIn("Режим: Комфорт", self.run_("report")[1])
+
     def test_mama(self):
         code, text = self.run_("mode", "зимний", "мама")
         self.assertEqual(code, 0, text)
