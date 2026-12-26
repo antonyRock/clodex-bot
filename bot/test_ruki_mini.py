@@ -42,6 +42,7 @@ os.makedirs(os.path.join(home, ".config"), exist_ok=True)
 os.symlink(os.environ["RUKI_CONF"], os.path.join(home, ".config/ruki-mini"))
 for s in (rs, hs):
     threading.Thread(target=s.serve_forever, daemon=True).start()
+r.init()
 CK, BK = r.key("client.key"), r.key("button.key")
 os.makedirs(m.EXPORT_DIR)
 os.makedirs(m.SELECT_DIR)
@@ -73,6 +74,16 @@ def rpc(method, params=None, **h):
 
 def call(tool_, **args):
     return rpc("tools/call", {"name": tool_, "arguments": args})[1]["result"]
+
+
+nomer = [0]
+
+
+def pressed(tool_, id=None, ts=None, **args):
+    """Действие после кнопки: как его шлёт Mac-помощник — с номером задачи и её временем."""
+    nomer[0] += 1
+    return post(U + "/run", {"tool": tool_, "args": args, "confirmed": True, "id": id or f"m{nomer[0]}",
+                             "ts": ts or time.time()}, **{"X-Ruki-Key": BK})[1]
 
 
 get = lambda p, **h: json.loads(urllib.request.urlopen(urllib.request.Request(R + p, headers=h), timeout=20).read() or b"null")
@@ -170,12 +181,12 @@ ok("Ничего ещё не сделано" in call("blender_render", file=blen
 ok("сцена.blend, кадры 1–1" in get("/mac/done")[0]["text"], "текст кнопки рендера")
 def job(slow):
     os.environ["SLOW"] = str(slow)
-    x = post(U + "/run", {"tool": "blender_render", "args": {"file": blend, "from": "1", "to": "3"}, "confirmed": True}, **{"X-Ruki-Key": BK})[1]
+    x = pressed("blender_render", file=blend, **{"from": "1", "to": "3"})
     return x["text"].split("Задача ")[1].split(",")[0]
 j1 = job(30)
 x = call("job_status", id=j1)["content"][0]["text"]
 ok("идёт" in x and "файлов" in x and "из 3" in x, x)
-ok(not post(U + "/run", {"tool": "blender_render", "args": {"file": blend}, "confirmed": True}, **{"X-Ruki-Key": BK})[1]["ok"], "вторая сразу — отказ")
+ok(not pressed("blender_render", file=blend)["ok"], "вторая сразу — отказ")
 ok("Остановил" in call("job_stop", id=j1)["content"][0]["text"], "остановка")
 def done_msg():
     for _ in range(50):
@@ -196,6 +207,71 @@ i = post(R + "/mac/enqueue", {"text": "x", "quiet": True, "ruki": {"tool": "phot
 ok(get(f"/mac/wait?id={i}&sec=1") == {"wait": True}, "ожидание кончилось")
 mac_step()
 ok([x["kind"] for x in get("/mac/done")] == ["result"], "опоздавший ответ — сообщением")
+# --- одноразовые номера ---
+def raw_run(**kw):
+    return post(U + "/run", {"tool": "photos_favorite", "args": {"uuids": ids[0]}, "confirmed": True, **kw}, **{"X-Ruki-Key": BK})[1]
+now = time.time()
+ok(raw_run(id="m500", ts=now)["ok"], "первый раз — выполняется")
+x = raw_run(id="m500", ts=now)
+ok(not x["ok"] and "уже использовано" in x["text"], "повтор того же подтверждения — отказ")
+ok(raw_run(id="m500", ts=now + 1)["ok"], "сервер перезапустили: тот же m500 с другим временем — новая задача")
+for bad in ({}, {"id": "m501"}, {"ts": now}, {"id": "m501", "ts": now - 1801}, {"id": "m501", "ts": now + 900}, {"id": "", "ts": now},
+            {"id": "m501", "ts": "сейчас"}, {"id": "m501", "ts": True}, {"id": 5, "ts": now}, {"id": "../m", "ts": now}):
+    ok(not raw_run(**bad)["ok"], f"без номера, просроченное или из будущего — отказ: {bad}")
+NOM = os.path.join(os.environ["RUKI_CONF"], "nomera.json")
+ok("m500" in open(NOM).read() and oct(os.stat(NOM).st_mode)[-3:] == "600", "номера на диске и закрыты")
+open(NOM, "w").write("{мусор")
+ok("уже использовано" in raw_run(id="m500", ts=now)["text"], "список номеров испорчен — старые подтверждения не проходят")
+time.sleep(0.01)
+ok(raw_run(id="m502", ts=time.time())["ok"], "а новые — проходят")
+# --- просьбы о кнопке: без повторов и не больше 10 в час ---
+r.state_save("prosby.json", {})
+get("/mac/done"), relay.mac["pending"].clear()
+a = call("photos_favorite", uuids=ids[:1])["content"][0]["text"]
+b = call("photos_favorite", uuids=ids[:1])["content"][0]["text"]
+ok("пришла кнопка" in a and "уже ждёт кнопку" in b and len(relay.mac["pending"]) == 1, "одинаковая просьба — одна кнопка")
+ok(raw_run(id="m503", ts=time.time())["ok"] is True, "нажали")
+r.ask_done("photos_favorite", {"uuids": ids[:1]})
+ok("пришла кнопка" in call("photos_favorite", uuids=ids[:1])["content"][0]["text"], "после нажатия можно просить снова")
+for i in range(8):
+    relay.mac["pending"].clear()
+    ok(not call("photos_keyword_add", keyword=f"к{i}", uuids=ids[:1])["isError"], "до десяти — можно")
+x = call("photos_keyword_add", keyword="к9", uuids=ids[:1])
+ok(x["isError"] and "слишком много" in x["content"][0]["text"], "одиннадцатая за час — отказ")
+relay.mac["pending"].clear()
+x = rpc("tools/call", {"name": "photos_keyword_add", "arguments": {"keyword": "к9", "uuids": ids[:1]}}, **{"User-Agent": "claude/1"})[1]["result"]
+ok(not x["isError"], "у другого источника свой счёт")
+r.state_save("prosby.json", {"times": {f"и{i}": [time.time()] * 10 for i in range(3)}})
+ok(call("photos_favorite", uuids=ids[1:2])["isError"], "и общий предел: сменой имени не обойти")
+r.state_save("prosby.json", {})
+# --- журнал и права файлов ---
+call("photos_search", секрет="пароль-в-журнал")
+LOG = open(os.environ["RUKI_LOG"], encoding="utf-8").read()
+ok("пароль-в-журнал" not in LOG and "зн., sha" in LOG, "незнакомый аргумент в журнал не попадает")
+ok(oct(os.stat(os.environ["RUKI_LOG"]).st_mode)[-3:] == "600", "журнал закрыт")
+os.chmod(os.path.join(os.environ["RUKI_CONF"], "client.key"), 0o644)
+r.key("client.key")
+ok(oct(os.stat(os.path.join(os.environ["RUKI_CONF"], "client.key")).st_mode)[-3:] == "600", "открытый ключ закрывается сам")
+ok(r.service_volume("Recovery") and r.service_volume("Preboot 1") and not r.service_volume("Медиатека"), "служебные тома не показываем")
+# --- стоп-кран ---
+get("/mac/done")
+time.sleep(1.1)
+j3 = job(30)
+x = call("pause")
+ok(not x["isError"] and "долгих задач: 1" in x["content"][0]["text"], x)
+ok("остановлена" in done_msg()["text"], "долгая задача остановлена")
+ok(oct(os.stat(r.PAUSE).st_mode)[-3:] == "600" and r.paused(), "пауза — файл: переживает перезапуск")
+for t, a in (("photos_search", {}), ("app_open", {}), ("job_files", {"id": j3}), ("photos_favorite", {"uuids": ids[0]})):
+    x = call(t, **a)
+    ok(x["isError"] and "на паузе" in x["content"][0]["text"], f"{t} на паузе — отказ")
+x = pressed("blender_render", file=blend)
+ok(not x["ok"] and "на паузе" in x["text"] and not r.procs, "нажатая раньше кнопка на паузе не сработает")
+ok("стоит с" in call("mini_status")["content"][0]["text"] and not call("job_status")["isError"], "состояние видно и на паузе")
+x = call("resume")
+ok("Ничего ещё не сделано" in x["content"][0]["text"] and r.paused(), "снять паузу — только кнопкой")
+ok(pressed("resume")["ok"] and not r.paused(), "кнопка снимает паузу")
+ok(call("resume")["isError"], "паузы нет — кнопку не просим")
+ok("Пауза: нет" in call("mini_status")["content"][0]["text"], "паузы нет")
 hs.shutdown(); hs.server_close()
 ok("не отвечает" in m.ruki_run({"ruki": {"tool": "photos_check", "args": {}}})[1], "программа выключена — понятный ответ")
 ok(sum('"tool"' in l for l in open(os.environ["RUKI_LOG"])) > 10, "журнал ведётся")

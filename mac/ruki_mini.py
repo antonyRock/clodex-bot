@@ -6,16 +6,19 @@
 
 Слушает 127.0.0.1:8791:
   POST /mcp  — стандарт MCP (JSON-RPC, ответы application/json): Claude, Codex и другие. Ключ: Authorization: Bearer <client.key>
-  POST /run  — {"tool", "args", "confirmed", "src"} от Mac-помощника (mac_agent.py), он передаёт просьбы бота.
+  POST /run  — {"tool", "args", "confirmed", "src", "id", "ts"} от Mac-помощника (mac_agent.py), он передаёт просьбы бота.
                Ключ: X-Ruki-Key: <button.key>. Только здесь бывает confirmed — его ставит сервер после кнопки «✅ Выполнять».
+               confirmed действует один раз: номер задачи id и её время ts записываются, повтор и просроченное — отказ.
 Правки (альбом, избранное, ключевые слова, удаление) без кнопки не выполняются ни для какой нейросети: служба сама
 просит сервер показать кнопку в Telegram (/api/mac/ask), текст на ней пишет код, а не нейросеть.
-Ключи — ~/.config/ruki-mini/ (создаются сами, 600). Журнал — ~/Library/Logs/ruki-mini.log, строка JSON на вызов.
+Ключи — ~/.config/ruki-mini/ (создаются сами, 600), там же номера выполненных задач, просьбы о кнопке и пауза.
+Стоп-кран: pause останавливает всё без кнопки, resume — только кнопкой. Журнал — ~/Library/Logs/ruki-mini.log, строка JSON
+на вызов; введённый текст, код и SQL туда не пишутся — только длина и хэш.
 Кроме «Фото»: состояние mini, открытие программ и долгие задачи (рендер Blender). Долгая задача идёт в фоне; нейросеть
 смотрит за ней через job_status (ход, последние строки журнала) и может остановить; о конце владельцу приходит сообщение.
 Что умеет «Фото», проверяет раздел --photos в mac_agent.py: здесь только список инструментов и доступ к ним.
 """
-import base64, glob, hmac, importlib.util, json, os, re, secrets, signal, subprocess, sys, tempfile, threading, time
+import base64, glob, hashlib, hmac, importlib.util, json, math, os, re, secrets, signal, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -24,12 +27,18 @@ PORT = int(os.environ.get("RUKI_PORT", "8791"))
 CONF = os.environ.get("RUKI_CONF", f"{HOME}/.config/ruki-mini")
 AGENT = os.environ.get("RUKI_AGENT", f"{HOME}/bin/mac_agent.py")
 LOG = os.environ.get("RUKI_LOG", f"{HOME}/Library/Logs/ruki-mini.log")
-MAX_BODY, TOOL_TIMEOUT, MAX_TEXT = 256 * 1024, 14 * 60, 60000
+MAX_BODY, TOOL_TIMEOUT, MAX_TEXT = 512 * 1024, 14 * 60, 60000
+TIMEOUTS = {}                   # у кого меньше TOOL_TIMEOUT, секунд
 VERSION = "0.2"
 JOBS = os.environ.get("RUKI_JOBS", f"{HOME}/Claude_кэш/ruki-mini-задачи")   # папка на задачу: job.json, log.txt, результат
 JOB_MAX, JOB_HOURS = 1, 6      # долгих задач сразу; дольше — остановить
 BLENDER = os.environ.get("RUKI_BLENDER", "/Applications/Blender.app/Contents/MacOS/Blender")
+RUN_TTL, ASK_TTL = 30 * 60, 30 * 60     # нажатая кнопка действует 30 мин (как STALE в mac_agent.py); кнопка ждёт 30 мин
+ASK_HOUR, ASK_ALL = 10, 30     # просьб о кнопке за час: от одного источника и всего
+PAUSE = os.path.join(CONF, "pauza.json")
+PAUSE_OK = ("mini_status", "job_status", "pause", "resume")   # что работает на паузе
 one = threading.Lock()          # «Фото» — по одному действию за раз
+state_lock = threading.Lock()   # номера задач и просьбы о кнопке
 
 S, B, I = {"type": "string"}, {"type": "boolean"}, {"type": "integer"}
 UUIDS = {"type": "array", "items": S, "description": "номера объектов (uuid) из photos_search"}
@@ -42,9 +51,10 @@ FIND = {"from": {**S, "description": "с даты ГГГГ-ММ-ДД"}, "to": {*
         "only-photos": B, "only-movies": B}
 
 
-def tool(op, text, props, need=(), write=False, first="", fn=""):
-    """fn — имя функции в этом файле; без неё — действие «Фото» (op) в mac_agent.py."""
-    return {"op": op, "text": text, "props": props, "need": list(need), "write": write, "first": first, "fn": fn}
+def tool(op, text, props, need=(), write=False, first="", fn="", acts=False):
+    """fn — имя функции в этом файле; без неё — действие «Фото» (op) в mac_agent.py.
+    write — нужна кнопка владельца; acts — кнопка не нужна, но это не только чтение."""
+    return {"op": op, "text": text, "props": props, "need": list(need), "write": write, "first": first, "fn": fn, "acts": acts}
 
 
 TOOLS = {
@@ -69,7 +79,7 @@ TOOLS = {
     "mini_status": tool("", "Состояние Mac mini: версия macOS, время работы, нагрузка, память, диски, синхронизация, долгие задачи.",
                         {}, fn="mini_status"),
     "app_open": tool("", "Открыть программу на экране Mac mini. Без name — список установленных.",
-                     {"name": {**S, "description": "название, как в папке «Программы»"}}, fn="app_open"),
+                     {"name": {**S, "description": "название, как в папке «Программы»"}}, fn="app_open", acts=True),
     "blender_render": tool("", "Рендер готового файла .blend в фоне. Нужна кнопка владельца. Ход — job_status.",
                            {"file": {**S, "description": "путь к .blend в Claude_AI или ~/Claude_кэш"},
                             "from": {**I, "description": "первый кадр"}, "to": {**I, "description": "последний кадр"}},
@@ -77,8 +87,18 @@ TOOLS = {
     "job_status": tool("", "Как идёт долгая задача: состояние, ход, последние строки журнала. Без id — все последние.",
                        {"id": S, "lines": {**I, "description": "строк журнала, по умолчанию 8"}}, fn="job_status"),
     "job_files": tool("", "Готовые файлы долгой задачи, первые 10. Из бота — приходят владельцу в Telegram.", {"id": S}, ["id"], fn="job_files"),
-    "job_stop": tool("", "Остановить долгую задачу «Рук mini».", {"id": S}, ["id"], fn="job_stop"),
+    "job_stop": tool("", "Остановить долгую задачу «Рук mini».", {"id": S}, ["id"], fn="job_stop", acts=True),
+    "pause": tool("", "Стоп-кран: остановить долгие задачи и отказывать во всех действиях. Кнопка не нужна.", {}, fn="pause", acts=True),
+    "resume": tool("", "Снять паузу. Нужна кнопка владельца.", {}, (), True, fn="resume"),
 }
+
+
+LONG = {}                           # (инструмент, аргумент): сколько байт можно; прочие строки — до 200 знаков в одну строку
+SECRET = ("text", "code", "sql")    # в журнал — только длина и хэш
+DESTRUCTIVE = ("photos_delete",)
+PREP = {"blender_render": "blender_render_ask", "resume": "resume_ask"}   # кто пишет текст кнопки; прочие — «Фото»
+SENT = {}                           # что из аргументов уходит на сервер с кнопкой; у прочих — всё
+HIDDEN = {}                         # служебные аргументы: их ставит эта программа, приходят только после кнопки
 
 
 class Refuse(Exception):
@@ -87,10 +107,82 @@ class Refuse(Exception):
 
 def log(**kw):
     try:
-        with open(LOG, "a", encoding="utf-8") as f:
+        with os.fdopen(os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as f:
             f.write(json.dumps({"t": time.strftime("%F %T"), **kw}, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def sha(x):
+    return hashlib.sha256(x if isinstance(x, bytes) else str(x).encode("utf-8", "replace")).hexdigest()
+
+
+def for_log(name, args):
+    """Аргументы для журнала: введённый текст, код, SQL и всё незнакомое — длиной и хэшем, адрес — без параметров."""
+    if not isinstance(args, dict):
+        return f"не объект, {len(str(args))} зн."
+    props, out = TOOLS.get(name, {}).get("props", {}), {}
+    for k, v in list(args.items())[:20]:
+        if k in SECRET or (k not in props and k not in HIDDEN.get(name, {})):
+            out[str(k)[:40]] = f"{len(str(v))} зн., sha {sha(v)[:12]}"
+        elif k == "url":
+            out[k] = re.split(r"[?#]", str(v))[0][:200]
+        else:
+            out[k] = v if isinstance(v, (bool, int, list)) else str(v)[:200]
+    return out
+
+
+def private(path, data):
+    """Записать файл только для владельца (600), целиком или никак."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{secrets.token_hex(4)}.new"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+    os.replace(tmp, path)
+
+
+def state(name):
+    """Состояние из файла JSON. Файла нет или он испорчен — {"_с": сейчас}: всё, что было раньше, считается неизвестным."""
+    try:
+        with open(os.path.join(CONF, name), encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"_с": time.time()}
+
+
+def state_save(name, d):
+    private(os.path.join(CONF, name), json.dumps(d, ensure_ascii=False))
+
+
+def once(jid, ts):
+    """Нажатая кнопка — одно выполнение. Номера сервера (m12) после его перезапуска начинаются заново, поэтому ключ — id и ts."""
+    if not isinstance(jid, str) or not re.fullmatch(r"[\w-]{1,40}", jid):
+        raise Refuse("после кнопки нужен номер задачи (id) — обновите mac_agent.py. Ничего не сделано")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        raise Refuse("после кнопки нужно время задачи (ts) — обновите mac_agent.py. Ничего не сделано")
+    now = time.time()
+    if now - ts > RUN_TTL or ts - now > 300:
+        raise Refuse("подтверждение просрочено — попросите кнопку ещё раз. Ничего не сделано")
+    k = f"{jid}@{float(ts)!r}"
+    with state_lock:
+        d = state("nomera.json")
+        known = k in d or ts <= d.get("_с", 0)
+        d = {x: t for x, t in d.items() if x == "_с" or now - t < 2 * RUN_TTL}
+        if not known:
+            d[k] = now
+        try:
+            state_save("nomera.json", d)      # сначала записать, потом делать: сбой посередине не даст повтора
+        except OSError as e:
+            raise Refuse(f"не записать номер задачи ({e.strerror}) — ничего не сделано")
+        if known:
+            raise Refuse("это подтверждение уже использовано — второй раз не выполняю")
+
+
+def paused():
+    return os.path.lexists(PAUSE)
 
 
 def key(name):
@@ -98,6 +190,8 @@ def key(name):
     try:
         k = open(path).read().strip()
         if k:
+            if os.stat(path).st_mode & 0o077:
+                os.chmod(path, 0o600)
             return k
     except OSError:
         pass
@@ -108,8 +202,9 @@ def key(name):
     return k
 
 
-def clean(name, args):
-    """Аргументы по схеме инструмента. Из команды бота всё приходит строками — приводим типы. Лишнее — отказ."""
+def clean(name, args, confirmed=False):
+    """Аргументы по схеме инструмента. Из команды бота всё приходит строками — приводим типы. Лишнее — отказ.
+    Служебные аргументы (HIDDEN) принимаются только после кнопки."""
     t = TOOLS.get(name)
     if not t:
         raise Refuse(f"инструмента «{name}» нет; есть: " + ", ".join(TOOLS))
@@ -117,6 +212,11 @@ def clean(name, args):
         raise Refuse("аргументы — объект «имя: значение»")
     out = {}
     for k, v in args.items():
+        if confirmed and k in HIDDEN.get(name, {}):
+            if not re.fullmatch(HIDDEN[name][k], str(v)):
+                raise Refuse(f"{k}: значение не годится")
+            out[k] = str(v)
+            continue
         p = t["props"].get(k)
         if p is None:
             raise Refuse(f"у {name} нет аргумента «{k}»; есть: " + (", ".join(t["props"]) or "никаких"))
@@ -132,6 +232,10 @@ def clean(name, args):
                 raise Refuse(f"{k}: нужно число")
         elif kind == "array":
             v = [str(x) for x in v] if isinstance(v, list) else [x for x in re.split(r"[\s,]+", str(v)) if x]
+        elif (name, k) in LONG:
+            v = str(v)
+            if len(v.encode("utf-8", "replace")) > LONG[name, k]:
+                raise Refuse(f"{k}: длиннее {LONG[name, k]} байт")
         else:
             v = str(v).strip()
             if v.startswith("-") or "\n" in v or len(v) > 200:
@@ -140,7 +244,7 @@ def clean(name, args):
                 raise Refuse(f"{k}: одно из " + ", ".join(p["enum"]))
         out[k] = v
     for k in t["need"]:
-        if not out.get(k):
+        if not out.get(k) and not (confirmed and name in SENT):   # код остался у службы: после кнопки приходит его хэш
             raise Refuse(f"не хватает аргумента «{k}»")
     if any(u.startswith("-") for u in out.get("uuids", [])):
         raise Refuse("uuids: не номер объекта")
@@ -178,11 +282,12 @@ def agent():
 
 
 def describe(name, args):
-    """Что увидит владелец на кнопке. Пишет код по проверенным аргументам: нейросеть этот текст не меняет."""
+    """→ (что увидит владелец на кнопке, служебные аргументы). Пишет код: нейросеть этот текст не меняет."""
+    return globals()[PREP[name]](args) if name in PREP else (photos_text(name, args), {})
+
+
+def photos_text(name, args):
     A = agent()
-    if name == "blender_render":
-        p, f, t = blend_file(args)
-        return f"Рендер Blender: {os.path.basename(p)}, кадры {f}–{t}\nФайл: {p}\nИдёт в фоне, до {JOB_HOURS} ч."
     try:
         a = A.photos_parser().parse_args(argv(name, args))
         if TOOLS[name]["first"]:
@@ -220,6 +325,14 @@ def sh(*cmd, timeout=15):
         return ""
 
 
+# тома самой macOS: владельцу они ни о чём не говорят
+SYS_VOLUMES = ("Recovery", "Preboot", "Update", "VM", "xarts", "iSCPreboot", "Hardware")
+
+
+def service_volume(name):
+    return name.split(" ")[0] in SYS_VOLUMES or name.startswith((".", "com.apple."))
+
+
 def mini_status(a):
     out = [f"Mac mini · macOS {sh('/usr/bin/sw_vers', '-productVersion')} · {sh('/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string')}"]
     boot = re.search(r"sec = (\d+)", sh("/usr/sbin/sysctl", "-n", "kern.boottime"))
@@ -230,7 +343,8 @@ def mini_status(a):
     free = re.search(r"(\d+)%", sh("/usr/bin/memory_pressure", "-Q").splitlines()[-1:][0] if sh("/usr/bin/memory_pressure", "-Q") else "")
     if free:
         out.append(f"Память: свободно {free.group(1)}%")
-    for title, path in [("Диск", "/")] + [("Диск «%s»" % os.path.basename(v), v) for v in sorted(glob.glob("/Volumes/*")) if os.path.ismount(v)]:
+    for title, path in [("Диск", "/")] + [("Диск «%s»" % os.path.basename(v), v) for v in sorted(glob.glob("/Volumes/*"))
+                                       if os.path.ismount(v) and not service_volume(os.path.basename(v))]:
         try:
             s = os.statvfs(path)
         except OSError:
@@ -241,7 +355,41 @@ def mini_status(a):
     out.append("Синхронизация: " + syncthing())
     run_ = [j for j in jobs() if j["state"] == "идёт"]
     out.append("Долгие задачи: " + ("; ".join(f"{j['id']} {j['title']}" for j in run_) or "нет"))
+    out.append("Пауза: " + (f"стоит {pause_since()}, снять — resume" if paused() else "нет"))
     return "\n".join(out), []
+
+
+def pause_since():
+    try:
+        return time.strftime("с %H:%M %d.%m", time.localtime(os.lstat(PAUSE).st_mtime))
+    except OSError:
+        return ""
+
+
+def pause(a):
+    """Стоп-кран. Сначала запись, потом остановка: новая задача между ними уже не начнётся (job_start смотрит под замком)."""
+    was = paused()
+    if not was:
+        private(PAUSE, json.dumps({"t": time.time()}))
+    with jobs_lock:
+        run_ = list(procs.items())
+        stopped.update(j for j, _ in run_)
+    for _, p in run_:
+        job_kill(p)
+    return (("Пауза уже стояла." if was else "Пауза.") + f" Остановлено долгих задач: {len(run_)}. Новые действия не выполняются; "
+            "снять — resume, владельцу придёт кнопка."), []
+
+
+def resume_ask(a):
+    if not paused():
+        raise Refuse("паузы нет — снимать нечего")
+    return f"Снять паузу «Рук mini» (стоит {pause_since()}): нейросети снова смогут действовать на Mac mini.", {}
+
+
+def resume(a):
+    if paused():
+        os.unlink(PAUSE)
+    return "Пауза снята.", []
 
 
 def syncthing():
@@ -313,6 +461,8 @@ def jobs():
 def job_start(title, cmd, total=0):
     """Запустить в фоне с низким приоритетом. {out} в команде — папка результата."""
     with jobs_lock:
+        if paused():
+            raise Refuse("стоит пауза — ничего не запустил")
         if len(procs) >= JOB_MAX:
             raise Refuse("уже идёт долгая задача — дождитесь или остановите её: " + ", ".join(procs))
         jid = time.strftime("%Y%m%d-%H%M%S")
@@ -382,6 +532,11 @@ def blend_file(a):
     return p, f, t
 
 
+def blender_render_ask(a):
+    p, f, t = blend_file(a)
+    return f"Рендер Blender: {os.path.basename(p)}, кадры {f}–{t}\nФайл: {p}\nИдёт в фоне, до {JOB_HOURS} ч.", {}
+
+
 def blender_render(a):
     p, f, t = blend_file(a)
     # -Y — скрипты внутри файла не запускать: чужой .blend не выполнит на mini свой код
@@ -428,17 +583,52 @@ def job_stop(a):
 
 
 def ask_button(name, args, src):
-    """Попросить сервер показать владельцу кнопку. Выполнит потом Mac-помощник через /run с confirmed."""
-    text = describe(name, args)
+    """Попросить сервер показать владельцу кнопку. Выполнит потом Mac-помощник через /run с confirmed.
+    Та же просьба, пока ждёт, второй кнопки не даёт; просьб за час — не больше ASK_HOUR от источника и ASK_ALL всего."""
+    text, extra = describe(name, args)
+    if name in SENT:
+        args = {k: v for k, v in args.items() if k in SENT[name]}
+    send, now = {**args, **extra}, time.time()
+    same = sha(json.dumps([name, args, text], sort_keys=True, ensure_ascii=False))
+    with state_lock:
+        d = state("prosby.json")
+        times = {x: [t for t in v if 0 <= now - t < 3600] for x, v in d.get("times", {}).items()}
+        wait = {k: w for k, w in d.get("wait", {}).items() if 0 <= now - w["t"] < ASK_TTL}
+        if same in wait:
+            return (f"Такая же просьба уже ждёт кнопку в Telegram (задача {wait[same]['id']}) — вторую не отправил. "
+                    "Ничего ещё не сделано.")
+        if len(times.get(src, [])) >= ASK_HOUR or sum(map(len, times.values())) >= ASK_ALL:
+            raise Refuse("слишком много просьб о кнопке за час — подождите. Ничего не сделано")
+        r = ask_server(text, src, {"tool": name, "args": send})
+        times.setdefault(src, []).append(now)
+        wait[same] = {"t": now, "id": str(r.get("id"))[:20], "send": sent_key(name, send)}
+        state_save("prosby.json", {"times": {x: v for x, v in times.items() if v}, "wait": wait})
+    return ("Ничего ещё не сделано: владельцу в Telegram пришла кнопка «✅ Выполнять» (30 минут). "
+            f"Итог придёт туда же. Задача {r.get('id')}.\n\n{text}")
+
+
+def sent_key(name, args):
+    return sha(json.dumps([name, {k: str(v) for k, v in args.items()}], sort_keys=True, ensure_ascii=False))
+
+
+def ask_done(name, args):
+    """Кнопку нажали — такую же просьбу снова можно присылать."""
+    with state_lock:
+        d = state("prosby.json")
+        wait = {k: w for k, w in d.get("wait", {}).items() if w.get("send") != sent_key(name, args)}
+        state_save("prosby.json", {"times": d.get("times", {}), "wait": wait})
+
+
+def ask_server(text, src, act):
     A = agent()
     k = A.key()
     if not A.RELAY or not k:
         raise Refuse("нет связи с сервером (MAC_RELAY или ключ) — кнопку показать не могу, ничего не сделано")
-    body = json.dumps({"text": text, "src": src, "ruki": {"tool": name, "args": args}}, ensure_ascii=False).encode()
+    body = json.dumps({"text": text, "src": src, "ruki": act}, ensure_ascii=False).encode()
     req = urllib.request.Request(A.RELAY + "/ask", data=body, headers={
         "X-Router-Key": k, "Content-Type": "application/json", "User-Agent": "ruki-mini/1"})
     try:
-        r = json.loads(urllib.request.urlopen(req, timeout=20).read())
+        return json.loads(urllib.request.urlopen(req, timeout=20).read())
     except urllib.error.HTTPError as e:
         try:
             why = json.loads(e.read() or b"{}").get("text")
@@ -447,15 +637,18 @@ def ask_button(name, args, src):
         raise Refuse(f"сервер не показал кнопку ({why or e.code}) — ничего не сделано")
     except OSError as e:
         raise Refuse(f"сервер не ответил ({e}) — ничего не сделано")
-    return ("Ничего ещё не сделано: владельцу в Telegram пришла кнопка «✅ Выполнять» (30 минут). "
-            f"Итог придёт туда же. Задача {r.get('id')}.\n\n{text}")
 
 
-def run(name, args, confirmed=False, src=""):
-    """→ (успех, текст, файлы). Правка без кнопки превращается в просьбу о кнопке."""
-    t0, ok, text, files = time.time(), False, "", []
+def run(name, args, confirmed=False, src="", nomer=(None, None)):
+    """→ (успех, текст, файлы). Правка без кнопки превращается в просьбу о кнопке. nomer — (id, ts) нажатой кнопки."""
+    t0, ok, text, files, raw = time.time(), False, "", [], args
     try:
-        args = clean(name, args)
+        args = clean(name, args, confirmed)
+        if paused() and name not in PAUSE_OK:
+            raise Refuse("«Руки mini» на паузе — ничего не сделано. Снять паузу: resume, владельцу придёт кнопка")
+        if confirmed:
+            once(*nomer)
+            ask_done(name, args)
         if TOOLS[name]["write"] and not confirmed:
             text, ok = ask_button(name, args, src), True
         elif TOOLS[name]["fn"]:
@@ -469,7 +662,7 @@ def run(name, args, confirmed=False, src=""):
                 env["MAC_PHOTOS_DO"] = "1"
             with one:
                 p = subprocess.run([sys.executable, AGENT, "--photos", *argv(name, args)], env=env, text=True,
-                                   capture_output=True, timeout=TOOL_TIMEOUT, stdin=subprocess.DEVNULL)
+                                   capture_output=True, timeout=TIMEOUTS.get(name, TOOL_TIMEOUT), stdin=subprocess.DEVNULL)
             ok = p.returncode == 0
             text, files, bad = agent().split_send_files(p.stdout.strip() or p.stderr.strip()[-600:])
             if bad:
@@ -477,13 +670,17 @@ def run(name, args, confirmed=False, src=""):
     except Refuse as e:
         text = "Не вышло: " + str(e)
     except subprocess.TimeoutExpired:
-        text = f"Не вышло: дольше {TOOL_TIMEOUT // 60} минут — остановил."
+        text = f"Не вышло: дольше {TIMEOUTS.get(name, TOOL_TIMEOUT) // 60} мин — остановил."
     except Exception as e:      # неожиданное — тоже ответом и в журнал, а не оборванной связью
         ok, text = False, f"Не вышло: ошибка программы ({e!r})"[:400]
     if len(text) > MAX_TEXT:
         text = text[:MAX_TEXT] + "\n… обрезано, сузьте поиск"
-    log(tool=name, args=args, src=src, confirmed=confirmed, ok=ok, sec=round(time.time() - t0, 1), files=len(files),
-        **({} if ok else {"err": text[:300]}))
+    err = text[:300]
+    for k in SECRET:                # в отказе могли остаться куски введённого
+        if isinstance(raw, dict) and raw.get(k):
+            err = err.replace(str(raw[k]), "…")
+    log(tool=str(name)[:60], args=for_log(name, args), src=src, confirmed=confirmed, ok=ok, sec=round(time.time() - t0, 1),
+        files=len(files), **({} if ok else {"err": err}))
     return ok, text, files
 
 
@@ -512,7 +709,7 @@ def mcp(msg, src):
         res = {"tools": [{"name": n, "description": t["text"],
                           "inputSchema": {"type": "object", "properties": t["props"], "required": t["need"],
                                           "additionalProperties": False},
-                          "annotations": {"readOnlyHint": not t["write"], "destructiveHint": n == "photos_delete"}}
+                          "annotations": {"readOnlyHint": not (t["write"] or t["acts"]), "destructiveHint": n in DESTRUCTIVE}}
                          for n, t in TOOLS.items()]}
     elif m == "tools/call":
         args = p.get("arguments") or {}
@@ -576,12 +773,19 @@ class H(BaseHTTPRequestHandler):
                     f"{n} {' '.join(('' if k in t['need'] else '[') + k + '=' + ('' if k in t['need'] else ']') for k in t['props'])} — {t['text']}"
                     for n, t in TOOLS.items())})
             ok, text, files = run(str(msg.get("tool")), msg.get("args") or {}, msg.get("confirmed") is True,
-                                  str(msg.get("src") or "бот")[:40])
+                                  str(msg.get("src") or "бот")[:40], (msg.get("id"), msg.get("ts")))
             return self.send(200, {"ok": ok, "text": text, "files": files})
         self.send(404)
 
 
-if __name__ == "__main__":
+def init():
+    """Ключи и список номеров. Списка нет — подтверждения, выданные до этой минуты, не принимаются."""
     key("client.key"), key("button.key")
+    if not os.path.exists(os.path.join(CONF, "nomera.json")):
+        state_save("nomera.json", state("nomera.json"))
+
+
+if __name__ == "__main__":
+    init()
     log(start=VERSION, port=PORT)
     ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

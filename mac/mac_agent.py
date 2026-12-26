@@ -1164,7 +1164,8 @@ def ruki_run(t):
     """Готовое действие «Рук mini» (С-313): без Claude, разрешения macOS — у программы «Руки mini». → (ok, текст, файлы)."""
     try:
         k = open(f"{HOME}/.config/ruki-mini/button.key").read().strip()
-        body = json.dumps({**t["ruki"], "confirmed": bool(t.get("confirmed")), "src": "бот"}, ensure_ascii=False).encode()
+        body = json.dumps({**t["ruki"], "confirmed": bool(t.get("confirmed")), "src": "бот",
+                           "id": t.get("id"), "ts": t.get("ts")}, ensure_ascii=False).encode()   # по ним кнопка срабатывает один раз
         req = urllib.request.Request(RUKI_URL, data=body, headers={"X-Ruki-Key": k, "Content-Type": "application/json"})
         r = json.loads(urllib.request.urlopen(req, timeout=TASK_TIMEOUT).read())
         return bool(r.get("ok")), str(r.get("text") or "Готово."), list(r.get("files") or [])[:SEND_MAX]
@@ -1196,7 +1197,9 @@ def loop():
             if time.time() - float(t.get("ts") or time.time()) > STALE:
                 ok, text = False, "Задача ждала Mac больше 30 минут — не выполнял. Повторите, если ещё нужно."
             else:
-                log("задача", t["id"], "ВЫПОЛНИТЬ" if t.get("confirmed") else "узнать", t.get("text", "")[:120])
+                # у готового действия в тексте бывает введённое в поля, код или SQL — в журнал только его имя
+                what = f"Руки mini: {t['ruki'].get('tool')}" if t.get("ruki") else t.get("text", "")[:120]
+                log("задача", t["id"], "ВЫПОЛНИТЬ" if t.get("confirmed") else "узнать", what)
                 ok, text, files = ruki_run(t) if t.get("ruki") else run_task(t.get("text", ""), confirmed=bool(t.get("confirmed")))
                 bad = upload_files(hdr, t["id"], files)
                 if bad:
