@@ -1,5 +1,5 @@
 [Unit]
-Description=Support bot for the Diktovka app (feedback triage)
+Description=Support bot for the owner's apps (feedback triage)
 After=network.target
 # без ключа службы не бывает: его создаёт человек в @BotFather
 ConditionPathExists=/root/.config/podderzhka.token
@@ -22,7 +22,8 @@ TemporaryFileSystem=/Users:ro
 BindReadOnlyPaths=/root/tg-bot/podderzhka.py:/run/podderzhka-bin/podderzhka.py
 BindReadOnlyPaths=/root/.local/bin/claude:/run/podderzhka-bin/claude
 # минус — «нет папки, не беда»: без кода разбор идёт по отзыву и журналу
-BindReadOnlyPaths=-/root/diktovka-src:/run/podderzhka-kod
+BindReadOnlyPaths=-/root/diktovka-src:/run/podderzhka-kod/diktovka
+BindReadOnlyPaths=-/root/clodex-src:/run/podderzhka-kod/clodex
 BindReadOnlyPaths=-/root/tg-bot/venv:/run/podderzhka-golos/venv
 BindReadOnlyPaths=-/root/tg-bot/models:/run/podderzhka-golos/models
 MemoryMax=1500M

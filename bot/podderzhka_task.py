@@ -8,7 +8,7 @@ import json, os, re, stat, sys
 
 BOX = os.environ.get("SUPPORT_BOX", "/var/lib/private/podderzhka/zadachi")
 DONE = os.environ.get("SUPPORT_DONE", "/var/lib/private/podderzhka/zadachi-itog")
-PROJECT = "voice"
+PROJECTS = {"diktovka": ("личные", "voice"), "clodex": ("система", "chats"), "doctor": ("личные", "app")}      # программа → сфера и код проекта; не названа — без проекта
 
 
 def read(path):
@@ -18,7 +18,7 @@ def read(path):
             raise ValueError("не файл")
         x = json.loads(f.read(20_000))
     title, note = (re.sub(r"[\s·]+", " ", str(x[k])).strip() for k in ("title", "note"))
-    return title[:110], note[:600]
+    return title[:110], note[:600], *PROJECTS.get(str(x.get("prog", "diktovka")), ("личные", "—"))      # до общего бота поля «prog» не было
 
 
 def main(add):
@@ -28,8 +28,8 @@ def main(add):
             os.remove(p) if not os.path.isdir(p) else None
             continue
         try:
-            title, note = read(p)
-            out = {"ok": True, "text": add(title, "личные", project=PROJECT, note=note, source="бот поддержки, кнопка «Поставить задачу»").lstrip("✅ ").split("\n")[0]}
+            title, note, sphere, project = read(p)
+            out = {"ok": True, "text": add(title, sphere, project=project, note=note, source="бот поддержки, кнопка «Поставить задачу»").lstrip("✅ ").split("\n")[0]}
         except Exception as e:
             out = {"ok": False, "text": str(e)[:250] or type(e).__name__}
         os.remove(p)      # и при ошибке: иначе systemd запускал бы нас по кругу; причина — на карточке

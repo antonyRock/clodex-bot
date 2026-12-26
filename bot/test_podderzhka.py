@@ -7,6 +7,7 @@ os.environ.update(SUPPORT_OWNER="1", STATE_DIRECTORY=T, CREDENTIALS_DIRECTORY=T,
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import podderzhka as P, podderzhka_task as K
 
+REAL_ASK = P.ask
 GOOD = {"vyvod": "ispravit", "prichina": "Запись обрывается", "srochnost": "сегодня", "pohozhie": "1, 2", "otvet": "Исправлю", "zadacha": "Исправить · обрыв записи"}
 
 
@@ -73,6 +74,43 @@ class Test(unittest.TestCase):
             k, a = P.parse_start(bad)
             self.assertNotIn("<", P.about(a), bad)
         self.assertLessEqual(len("p_0-1-179_27-12-11_MacBookPro18-13_128_MacBook-Pro"), 64)
+
+    def test_programs(self):
+        k, a = P.parse_start("i_clodex_0-9-104_27-2-1_1-107-0")
+        self.assertEqual((k, P.program(a)[1], P.about(a)), ("i", "Clodex", "0.9.104 · VS Code 1.107.0 · macOS 27.2.1"))
+        self.assertEqual(P.parse_start("p_clodex_0-9-104")[1], {"prog": "clodex", "v": "0.9.104"}); self.assertEqual(P.parse_start("p_clodex")[1], {})
+        self.assertEqual(P.program(P.parse_start("p_0-1-79_27-2")[1])[1], "Диктовка Антон")      # ссылки выпущенных версий
+        self.assertEqual(P.program({"v": "0.1.79"})[1], "Диктовка Антон"); self.assertEqual(P.program({}), ("", ""))
+        self.report(start="/start p_clodex_0-9-104_27-2-1_1-107-0")
+        self.assertIn("поддержка программы «Clodex»", "".join(self.to(7))); self.assertNotIn("Контакты", "".join(self.to(7)))
+        self.assertIn("Проблема №1 · Clodex", self.card()["text"]); self.assertIn("VS Code 1.107.0", self.card()["text"])
+        self.tap(1, "o:task:1"); got = []
+        K.main(lambda t, s, **k: got.append((s, k["project"])) or "✅ Добавлено"); self.assertEqual(got, [("система", "chats")]); P.tasks_back()
+
+    def test_program_asked(self):
+        self.msg(7, "/start"); self.assertIn("О какой программе", self.to(7)[-1])
+        self.tap(7, "a:clodex"); self.tap(7, "k:p"); self.assertIn("Чужую переписку", self.to(7)[-1])
+        self.msg(7, "Не открывается"); self.wait(); self.assertIn("Проблема №1 · Clodex", self.card()["text"])
+        self.tap(7, "a:nope"); self.assertEqual(P.B["users"]["7"]["app"], {"prog": "clodex"})
+        self.msg(8, "Привет, сломалось"); self.tap(8, "a:doctor"); self.wait(); self.assertIn("№2 · Доктор Антон", self.card()["text"])
+        self.msg(9, "Сломалось"); self.wait(); self.assertIn("программа не названа", self.card()["text"])
+
+    def test_claude_sees_one_program(self):
+        """Claude получает папку с кодом только той программы, о которой отзыв, и прошлые отзывы о ней же."""
+        seen = []
+        def run(cmd, input="", **k):
+            seen.append((cmd, input)); return types.SimpleNamespace(stdout=json.dumps({"result": json.dumps(GOOD)}))
+        real, P.subprocess.run = P.subprocess.run, run
+        try:
+            app = {"clodex": {"prog": "clodex", "v": "0.9.104"}, "diktovka": {"v": "0.1.79"}, "": {}}
+            P.B["reports"] = {str(i): {"uid": 7, "kind": "p", "app": a, "texts": ["слова " + k], "files": []} for i, (k, a) in enumerate(app.items(), 1)}
+            for i, k in enumerate(app, 1):
+                REAL_ASK(str(i)); cmd, q = seen[-1]; line = " ".join(cmd); d = os.path.join(P.CODE, k) if k else P.CODE
+                self.assertIn(f"Read(/{d}/**)", cmd); self.assertEqual(cmd[cmd.index("--add-dir") + 1], d); self.assertNotIn("{code}", line); self.assertNotIn("{what}", line)
+                self.assertNotIn("слова", q.split("ПРОШЛЫЕ ОТЗЫВЫ")[1])
+            self.assertIn("«Clodex»", " ".join(seen[0][0])); self.assertIn("Clodex, 0.9.104", seen[0][1])
+        finally:
+            P.subprocess.run = real
 
     def test_whole_way(self):
         self.msg(7, "/start p_0-1-79_27-2-1_Mac17-4_32_MacBook-Air")

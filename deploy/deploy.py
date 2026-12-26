@@ -165,7 +165,7 @@ def main():
         run("systemctl", "enable", "diktovka-diary.path")    # дневник диктовок с iPhone
         run("systemctl", "restart", "diktovka-diary.path")
     if any(rel.endswith(("podderzhka.py", "podderzhka.service", "podderzhka-task.path")) for rel, _ in changes):
-        if os.path.exists("/root/.config/podderzhka.token"):    # бот поддержки «Диктовки Антон»
+        if os.path.exists("/root/.config/podderzhka.token"):    # бот поддержки: один на все программы
             run("systemctl", "enable", "podderzhka", "podderzhka-task.path")
             run("systemctl", "restart", "podderzhka", "podderzhka-task.path")
         else:
