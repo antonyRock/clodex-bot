@@ -25,7 +25,7 @@ globals().update({{k: v for k, v in vars(_m).items() if not k.startswith("__")}}
 os.environ.update(HOME=home, CLAUDE_AI=os.path.join(tmp, "Claude_AI"), ROUTER_RELAY_TOKEN=tok, ROUTER_SECRETS=sec,
                   MAC_FILES=os.path.join(tmp, "files"), RUKI_AGENT=stub, RUKI_CONF=os.path.join(tmp, "conf"),
                   RUKI_LOG=os.path.join(tmp, "ruki.log"), RUKI_JOBS=os.path.join(tmp, "jobs"),
-                  RUKI_BLENDER=os.path.join(tmp, "blender"))
+                  RUKI_BLENDER=os.path.join(tmp, "blender"), RUKI_SANDBOX=os.path.join(tmp, "sandbox-exec"))
 os.environ.pop("MAC_PHOTOS_DO", None)
 sys.path[:0] = [HERE, MAC]
 import router_relay as relay  # noqa: E402
@@ -207,6 +207,99 @@ i = post(R + "/mac/enqueue", {"text": "x", "quiet": True, "ruki": {"tool": "phot
 ok(get(f"/mac/wait?id={i}&sec=1") == {"wait": True}, "ожидание кончилось")
 mac_step()
 ok([x["kind"] for x in get("/mac/done")] == ["result"], "опоздавший ответ — сообщением")
+# --- код для Blender ---
+fake = lambda path, body: (open(path, "w").write(body), os.chmod(path, 0o755))
+KOD = "import bpy\n# СЕКРЕТНАЯ-СТРОКА\nбpy = 1\n" + "x = 1\n" * 30 + "# конец-кода\n"
+relay.mac["pending"].clear()
+ok("sandbox-exec" in call("blender_script", code=KOD)["content"][0]["text"] and not relay.mac["pending"], "нет песочницы — отказ")
+# поддельная песочница: пишет, с чем её вызвали, и выполняет команду дальше без Blender
+fake(os.environ["RUKI_SANDBOX"], '#!/bin/bash\n[ "$1" = "-f" ] || exit 9\necho "профиль: $2"\necho "HOME=$HOME TMPDIR=$TMPDIR OUT=$OUT PWD=$PWD КЛЮЧ=${ROUTER_SECRETS:-нет}"\n'
+     'shift 2\necho "команда: $*"\nfor a in "$@"; do k="$a"; done\ncp "$k" "$OUT/kod-kopia.py"\nln -s "' + sec + '" "$OUT/ssylka.png"; mkdir "$OUT/папка"\nexit 0\n')
+get("/mac/done")
+x = call("blender_script", code=KOD, file=blend)
+ok("Ничего ещё не сделано" in x["content"][0]["text"], x)
+d = get("/mac/done")[0]
+ok("sha256" in d["text"] and "import bpy" in d["text"] and "сцена.blend" in d["text"] and "конец-кода" not in d["text"], d["text"])
+sent = relay.mac["pending"][d["id"]]["ruki"]["args"]
+ok(set(sent) == {"sha", "stamp", "file"} and "конец-кода" not in json.dumps(relay.mac["pending"], ensure_ascii=False), "код на сервер не уходит")
+kod = os.path.join(r.CODE, sent["sha"] + ".py")
+ok(open(kod, encoding="utf-8").read() == KOD and oct(os.stat(kod).st_mode)[-3:] == "600", "код у службы, закрыт")
+ok(call("blender_script", sha=sent["sha"])["isError"] and call("blender_script", code=KOD, sha=sent["sha"])["isError"], "хэш нейросеть подставить не может")
+ok(not post(U + "/run", {"tool": "blender_script", "args": sent}, **{"X-Ruki-Key": BK})[1]["ok"], "и бот без кнопки — тоже")
+ok(not pressed("blender_script", code=KOD)["ok"], "после кнопки — только по хэшу")
+open(kod, "a").write("#")
+ok("не тот" in pressed("blender_script", **sent)["text"], "код на диске подменили — не запускаю")
+r.private(kod, KOD)
+ok("изменился" in pressed("blender_script", **{**sent, "stamp": "1:1"})["text"], "исходный .blend подменили — не запускаю")
+time.sleep(1.1)
+x = pressed("blender_script", **sent)
+ok(x["ok"], x)
+jid = x["text"].split("Задача ")[1].split(",")[0]
+d = done_msg()
+ok(d["ok"], d)
+J = os.path.realpath(r.job_path(jid))
+x = call("job_status", id=jid, lines=20)["content"][0]["text"]
+ok(f"HOME={J}/home TMPDIR={J}/tmp OUT={J}/out PWD={J}/out КЛЮЧ=нет" in x, "окружение чистое, всё внутри задачи: " + x)
+ok(f"{os.environ['RUKI_BLENDER']} -b --factory-startup -Y {os.path.realpath(blend)}" in x and "--python " + J in x, "команда Blender")
+ok(open(os.path.join(J, "out/kod-kopia.py"), encoding="utf-8").read() == KOD, "выполнен ровно присланный код")
+x = post(U + "/run", {"tool": "job_files", "args": {"id": jid}}, **{"X-Ruki-Key": BK})[1]
+ok([os.path.basename(f) for f in x["files"]] == ["kod-kopia.py"] and "папка" in x["text"], "ссылка из песочницы наружу файлом не считается")
+os.rename(J + "/out", J + "/out2"); os.symlink(home, J + "/out")
+ok(r.job_out(jid) == ([], []), "папку результата подменили ссылкой — ничего не отдаём")
+# профиль — текстом: вложенная песочница на машине разработки не запускается
+P = open(os.path.join(J, "pesochnitsa.sb"), encoding="utf-8").read().splitlines()
+at = lambda start: next(i for i, l in enumerate(P) if l.startswith(start))
+ok(P[0] == "(version 1)" and "(deny network*)" in P and "(deny file-write*)" in P and "(deny process-exec*)" in P and "(deny mach-lookup)" in P,
+   "сеть, запись, запуск программ и службы закрыты целиком")
+ok(not any(l.startswith(("(allow network", "(allow file*", "(allow file-read* (subpath \"/Users\")")) for l in P), "сеть и дом не открываются обратно")
+ok(f'(subpath "{os.path.realpath(home)}")' in P[at("(deny file-read*")] and '(subpath "/Users")' in P[at("(deny file-read*")], "дом закрыт для чтения целиком")
+ok(at("(deny file-read*") < at("(allow file-read* (subpath") and at("(deny file-write*)") < at("(allow file-write*"), "порядок: последнее правило главнее")
+w = P[at("(allow file-write*")]
+ok(all(f'(subpath "{J}/{x}")' in w for x in ("out", "tmp", "home")) and f'(subpath "{J}")' not in w, "запись — только внутрь out, tmp, home")
+ok(P[at("(allow file-write*") + 1] == f'(deny file-write* (literal "{J}/out") (literal "{J}/tmp") (literal "{J}/home"))', "сами папки не подменить")
+ok(f'(allow file-read* (literal "{os.path.realpath(blend)}"))' in P, "из дома — только указанный .blend")
+ok(not any(x in "".join(P) for x in ("windowserver", "SecurityServer", "pasteboard", "launchservices", "tccd")), "экран, ключи, буфер и программы закрыты")
+ok(r.sb('а"б\\в') == '"а\\"б\\\\в"', "кавычка в имени папки не ломает профиль")
+ok(all(l.count("(") == l.count(")") for l in P), "скобки сходятся")
+ok(call("blender_script", code="x" * (100 * 1024 + 1))["isError"] and call("blender_script", code="  ")["isError"], "больше 100 КБ и пустое — отказ")
+ok("СЕКРЕТНАЯ-СТРОКА" not in open(os.environ["RUKI_LOG"], encoding="utf-8").read(), "код в журнал не попадает")
+# --- сборка программ ---
+APP = os.path.join(home, "sborka")
+os.makedirs(os.path.join(APP, "scripts")), os.makedirs(os.path.join(APP, "dist")), os.makedirs(os.path.join(APP, ".build/x"))
+open(os.path.join(APP, "dist/старое"), "w").close(), open(os.path.join(APP, "main.txt"), "w").write("исходник")
+fake(os.path.join(APP, "scripts/build.sh"), '#!/bin/bash\nset -e\necho "версия=$1 дом=$HOME где=$PWD"\necho лог > .build/last.log\n[ ! -e .build/x ]\n'
+     '[ ! -e dist ]\nmkdir dist "dist/Проба.app"; cp main.txt "dist/Проба $1.dmg"\n')
+r.APPS.clear(); r.APPS["proba"] = {"dir": APP, "cmd": "./scripts/build.sh"}
+ok("proba: папку меняли" in call("app_builds")["content"][0]["text"], "список рецептов — без кнопки")
+for bad in ({"name": "другая", "version": "1.0"}, {"name": "proba", "version": "1.0; rm -rf /"}, {"name": "proba", "version": "$(id)"}, {"name": "proba"}):
+    ok(call("app_build", **bad)["isError"], f"отказ: {bad}")
+get("/mac/done")
+x = call("app_build", name="proba", version="1.2.3")
+d = get("/mac/done")[0]
+ok("«proba», версия 1.2.3" in d["text"] and "Папку меняли" in d["text"], d["text"])
+sent = relay.mac["pending"][d["id"]]["ruki"]["args"]
+os.utime(os.path.join(APP, "main.txt"), (time.time() + 60, time.time() + 60))
+ok("меняли после" in pressed("app_build", **sent)["text"], "папку меняли после просьбы — отказ")
+ok(not pressed("app_build", name="proba", version="1.2.3")["ok"], "без отметки времени — отказ")
+time.sleep(1.1)
+x = pressed("app_build", **{**sent, "stamp": str(r.app_changed("proba"))})
+ok(x["ok"], x)
+jid = x["text"].split("Задача ")[1].split(",")[0]
+d = done_msg()
+J = os.path.realpath(r.job_path(jid))
+x = call("job_status", id=jid)["content"][0]["text"]
+ok(d["ok"] and f"версия=1.2.3 дом={J}/home где={J}/src" in x, (d, x))
+ok(sorted(os.listdir(J + "/out")) == ["Проба 1.2.3.dmg", "Проба.app"] and not os.path.exists(J + "/src"), "готовое — в out, копия убрана")
+ok(os.listdir(os.path.join(APP, "dist")) == ["старое"] and not os.path.exists(os.path.join(APP, ".build/last.log")), "исходную папку не тронул")
+# --- медиатека ---
+x = json.loads(call("media_sql", sql="SELECT uuid\nFROM assets;", db="photos")["content"][0]["text"])
+ok(x["argv"] == ["--photos", "sql", "SELECT uuid\nFROM assets;", "--db=photos"], x)
+for bad in ("DELETE FROM assets", "SELECT 1; DROP TABLE assets", "SELECT " + "я" * 4000, "--db=photos", "ATTACH 'x' AS y"):
+    ok(call("media_sql", sql=bad)["isError"], f"не SELECT: {bad[:30]}")
+ok(call("media_sql", sql="SELECT 1", db="../x")["isError"], "база — только из двух")
+call("media_sql", sql="SELECT 'искомое-имя'")
+ok("искомое-имя" not in open(os.environ["RUKI_LOG"], encoding="utf-8").read(), "SQL в журнал не попадает")
+r.state_save("prosby.json", {})
 # --- одноразовые номера ---
 def raw_run(**kw):
     return post(U + "/run", {"tool": "photos_favorite", "args": {"uuids": ids[0]}, "confirmed": True, **kw}, **{"X-Ruki-Key": BK})[1]

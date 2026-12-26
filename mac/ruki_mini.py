@@ -18,7 +18,7 @@
 смотрит за ней через job_status (ход, последние строки журнала) и может остановить; о конце владельцу приходит сообщение.
 Что умеет «Фото», проверяет раздел --photos в mac_agent.py: здесь только список инструментов и доступ к ним.
 """
-import base64, glob, hashlib, hmac, importlib.util, json, math, os, re, secrets, signal, subprocess, sys, tempfile, threading, time
+import base64, glob, hashlib, hmac, importlib.util, json, math, os, re, secrets, signal, stat, subprocess, sys, tempfile, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -28,7 +28,7 @@ CONF = os.environ.get("RUKI_CONF", f"{HOME}/.config/ruki-mini")
 AGENT = os.environ.get("RUKI_AGENT", f"{HOME}/bin/mac_agent.py")
 LOG = os.environ.get("RUKI_LOG", f"{HOME}/Library/Logs/ruki-mini.log")
 MAX_BODY, TOOL_TIMEOUT, MAX_TEXT = 512 * 1024, 14 * 60, 60000
-TIMEOUTS = {}                   # у кого меньше TOOL_TIMEOUT, секунд
+TIMEOUTS = {"media_sql": 60}    # у кого меньше TOOL_TIMEOUT, секунд
 VERSION = "0.2"
 JOBS = os.environ.get("RUKI_JOBS", f"{HOME}/Claude_кэш/ruki-mini-задачи")   # папка на задачу: job.json, log.txt, результат
 JOB_MAX, JOB_HOURS = 1, 6      # долгих задач сразу; дольше — остановить
@@ -37,6 +37,10 @@ RUN_TTL, ASK_TTL = 30 * 60, 30 * 60     # нажатая кнопка дейст
 ASK_HOUR, ASK_ALL = 10, 30     # просьб о кнопке за час: от одного источника и всего
 PAUSE = os.path.join(CONF, "pauza.json")
 PAUSE_OK = ("mini_status", "job_status", "pause", "resume")   # что работает на паузе
+SANDBOX = os.environ.get("RUKI_SANDBOX", "/usr/bin/sandbox-exec")
+CODE = os.path.join(CONF, "kod")   # присланный код Blender до нажатия кнопки: имя файла — его sha256
+# Что умеем собирать: папка, команда (версия добавится последней). Сборка идёт в копии, исходную папку не трогает
+APPS = {"diktovka": {"dir": f"{HOME}/Claude_кэш/diktovka-sborka", "cmd": "./scripts/build_app.sh"}}
 one = threading.Lock()          # «Фото» — по одному действию за раз
 state_lock = threading.Lock()   # номера задач и просьбы о кнопке
 
@@ -84,6 +88,18 @@ TOOLS = {
                            {"file": {**S, "description": "путь к .blend в Claude_AI или ~/Claude_кэш"},
                             "from": {**I, "description": "первый кадр"}, "to": {**I, "description": "последний кадр"}},
                            ["file"], True, fn="blender_render"),
+    "blender_script": tool("", "Выполнить код Python в Blender: модель, рендер, файл .blend. Нужна кнопка владельца. Сети нет, домашняя папка "
+                           "закрыта; результаты сохраняй в текущую папку (или os.environ['OUT']). Ход — job_status, файлы — job_files.",
+                           {"code": {**S, "description": "код Python (bpy), до 100 КБ"},
+                            "file": {**S, "description": "исходный .blend в Claude_AI или ~/Claude_кэш, если нужен"}},
+                           ["code"], True, fn="blender_script"),
+    "app_builds": tool("", "Какие программы умею собирать и когда меняли их папки.", {}, fn="app_builds"),
+    "app_build": tool("", "Собрать программу владельца из её папки (без установки и выпуска). Нужна кнопка владельца. Ход — job_status.",
+                      {"name": {**S, "description": "название из app_builds"}, "version": {**S, "description": "цифры и точки: 1.2.3"}},
+                      ["name", "version"], True, fn="app_build"),
+    "media_sql": tool("sql", "Один запрос SELECT к базе медиатеки, только чтение, до 500 строк. media — таблицы assets, persons, labels, "
+                      "albums (ключ uuid); photos — база «Фото».",
+                      {"sql": {**S, "description": "SELECT …, до 4000 знаков"}, "db": {**S, "enum": ["media", "photos"]}}, ["sql"], first="sql"),
     "job_status": tool("", "Как идёт долгая задача: состояние, ход, последние строки журнала. Без id — все последние.",
                        {"id": S, "lines": {**I, "description": "строк журнала, по умолчанию 8"}}, fn="job_status"),
     "job_files": tool("", "Готовые файлы долгой задачи, первые 10. Из бота — приходят владельцу в Telegram.", {"id": S}, ["id"], fn="job_files"),
@@ -93,12 +109,13 @@ TOOLS = {
 }
 
 
-LONG = {}                           # (инструмент, аргумент): сколько байт можно; прочие строки — до 200 знаков в одну строку
+LONG = {("blender_script", "code"): 100 * 1024, ("media_sql", "sql"): 8000}   # (инструмент, аргумент): сколько байт можно; прочие строки — до 200 знаков в одну строку
 SECRET = ("text", "code", "sql")    # в журнал — только длина и хэш
 DESTRUCTIVE = ("photos_delete",)
-PREP = {"blender_render": "blender_render_ask", "resume": "resume_ask"}   # кто пишет текст кнопки; прочие — «Фото»
-SENT = {}                           # что из аргументов уходит на сервер с кнопкой; у прочих — всё
-HIDDEN = {}                         # служебные аргументы: их ставит эта программа, приходят только после кнопки
+PREP = {"blender_render": "blender_render_ask", "blender_script": "blender_script_ask", "app_build": "app_build_ask",
+        "resume": "resume_ask"}     # кто пишет текст кнопки; прочие — «Фото»
+SENT = {"blender_script": ("file",)}   # что из аргументов уходит на сервер с кнопкой; у прочих — всё
+HIDDEN = {"blender_script": {"sha": r"[0-9a-f]{64}", "stamp": r"[0-9.:]{1,60}"}, "app_build": {"stamp": r"\d{1,12}"}}   # служебные аргументы: их ставит эта программа, приходят только после кнопки
 
 
 class Refuse(Exception):
@@ -181,6 +198,13 @@ def once(jid, ts):
             raise Refuse("это подтверждение уже использовано — второй раз не выполняю")
 
 
+def plain(x, n):
+    """Чужая строка для показа: одной строкой, без управляющих и невидимых знаков, не длиннее n."""
+    x = "".join(c if c.isprintable() else " " for c in str(x) if unicodedata.category(c) != "Cf")
+    x = re.sub(r"\s+", " ", x).strip()
+    return x if len(x) <= n else x[:n - 1] + "…"
+
+
 def paused():
     return os.path.lexists(PAUSE)
 
@@ -234,6 +258,8 @@ def clean(name, args, confirmed=False):
             v = [str(x) for x in v] if isinstance(v, list) else [x for x in re.split(r"[\s,]+", str(v)) if x]
         elif (name, k) in LONG:
             v = str(v)
+            if "\0" in v:
+                raise Refuse(f"{k}: значение не годится")
             if len(v.encode("utf-8", "replace")) > LONG[name, k]:
                 raise Refuse(f"{k}: длиннее {LONG[name, k]} байт")
         else:
@@ -256,6 +282,10 @@ def argv(name, args):
     t, a = TOOLS[name], dict(args)
     if name == "photos_lists":
         return [a["what"]]
+    if name == "media_sql":
+        a["sql"] = a["sql"].strip()
+        if len(a["sql"]) > 4000 or not re.match(r"(select|with)\b", a["sql"], re.I) or ";" in a["sql"].rstrip("; \n"):
+            raise Refuse("sql: один запрос SELECT до 4000 знаков")
     a.pop("show", None)
     first = [a.pop(t["first"])] if t["first"] else []
     out = [t["op"], *first, *a.pop("uuids", [])]
@@ -458,23 +488,48 @@ def jobs():
     return out
 
 
-def job_start(title, cmd, total=0):
-    """Запустить в фоне с низким приоритетом. {out} в команде — папка результата."""
+def job_start(title, cmd, total=0, env=None, prep=None):
+    """Запустить в фоне с низким приоритетом. В команде {job} — папка задачи, {out} — папка результата.
+    prep(папка) — подготовить файлы до запуска; env — своё окружение, тогда рабочая папка — {out}."""
     with jobs_lock:
         if paused():
             raise Refuse("стоит пауза — ничего не запустил")
         if len(procs) >= JOB_MAX:
             raise Refuse("уже идёт долгая задача — дождитесь или остановите её: " + ", ".join(procs))
         jid = time.strftime("%Y%m%d-%H%M%S")
-        os.makedirs(job_path(jid, "out"))
+        d = os.path.realpath(job_path(jid))
+        out = os.path.join(d, "out")
+        os.makedirs(out)
+        os.chmod(d, 0o700)
         j = {"id": jid, "title": title, "state": "идёт", "t": time.time(), "total": total}
+        if prep:
+            prep(d)
+        fill = lambda x: x.replace("{job}", d).replace("{out}", out)
         with open(job_path(jid, "log.txt"), "w") as f:
-            p = subprocess.Popen(["/usr/bin/nice", "-n", "10", *[c.replace("{out}", job_path(jid, "out")) for c in cmd]], stdout=f,
-                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+            p = subprocess.Popen(["/usr/bin/nice", "-n", "10", *map(fill, cmd)], stdout=f, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True,
+                                 **({"env": {k: fill(v) for k, v in env.items()}, "cwd": out} if env else {}))
         procs[jid] = p
         job_save(j)
     threading.Thread(target=job_wait, args=(j, p), daemon=True).start()
     return j
+
+
+def job_out(jid):
+    """Готовое в папке out: (файлы, имена папок). Ссылки не берём: код мог подложить ссылку на чужой файл Mac."""
+    d = job_path(jid, "out")
+    files, dirs = [], []
+    if os.path.islink(d) or not os.path.isdir(d):
+        return files, dirs
+    for n in sorted(os.listdir(d)):
+        st = os.lstat(os.path.join(d, n))
+        if n.startswith("."):
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+            files.append(os.path.join(d, n))
+        elif stat.S_ISDIR(st.st_mode):
+            dirs.append(n)
+    return files, dirs
 
 
 def job_kill(p):
@@ -502,7 +557,7 @@ def job_wait(j, p):
             j["state"] = state
         j["end"] = time.time()
         job_save(j)
-    n = len(os.listdir(job_path(j["id"], "out")))
+    n = sum(map(len, job_out(j["id"])))
     mins = max(1, round((j["end"] - j["t"]) / 60))
     log(job=j["id"], state=j["state"], min=mins)
     tell(f"{j['title']}: {j['state']}. {mins} мин, файлов: {n}. Задача {j['id']}.", j["state"] == "готово")
@@ -545,13 +600,168 @@ def blender_render(a):
     return f"Запустил: {j['title']}. Задача {j['id']}, идёт в фоне. Ход — job_status, о конце придёт сообщение.", []
 
 
+# --- код для Blender: только в песочнице ---
+# Службы macOS, без которых не считается графика и не читаются шрифты. Экран, программы, связка ключей, буфер обмена сюда не входят
+MACH = ("com.apple.MTLCompilerService", "com.apple.cvmsServ", "com.apple.gpumemd.source", "com.apple.fonts", "com.apple.logd",
+        "com.apple.system.logger", "com.apple.system.notification_center", "com.apple.system.opendirectoryd.libinfo")
+
+
+def sb(path):
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def profile(job, blend=""):
+    """Профиль sandbox-exec. Закрыто целиком: сеть, вся запись, чтение всего дома, дисков и временных папок, запуск программ,
+    управление другими программами; потом открыто нужное. Действует последнее подходящее правило.
+    Писать можно внутрь out, tmp и home, но не в саму папку задачи: там журнал и состояние, их читает служба."""
+    app = os.path.realpath(BLENDER).split("/Contents/")[0]
+    if any("\n" in x for x in (job, blend, app)):
+        raise Refuse("перевод строки в пути — не запускаю")
+    ups = {"/"}
+    for p in (job, blend, app):
+        while p and p != "/":
+            p = os.path.dirname(p)
+            ups.add(p)
+    sub = lambda paths: " ".join(f"(subpath {sb(p)})" for p in paths)
+    lit = lambda paths: " ".join(f"(literal {sb(p)})" for p in paths)
+    own = [f"{job}/{d}" for d in ("out", "tmp", "home")]
+    blends = sorted({blend, unicodedata.normalize("NFC", blend), unicodedata.normalize("NFD", blend)}) if blend else []
+    return "\n".join([
+        "(version 1)", "(allow default)",
+        "(deny network*)",
+        f"(deny file-read* {sub(['/Users', os.path.realpath(HOME), '/Volumes', '/Network', '/private/tmp', '/private/var', '/Library/Keychains'])})",
+        f"(allow file-read-metadata {lit(sorted(ups))})",
+        f"(allow file-read* {sub(['/private/var/db/timezone', app, job])})",
+        *([f"(allow file-read* {lit(blends)})"] if blends else []),
+        "(deny file-write*)",
+        f"(allow file-write* {sub(own)} {lit(['/dev/null', '/dev/tty', '/dev/dtracehelper'])})",
+        f"(deny file-write* {lit(own)})",      # сами папки не переименовать и не подменить ссылкой
+        "(deny process-exec*)", f"(allow process-exec* {sub([app])})",
+        "(deny mach-lookup)", "(allow mach-lookup " + " ".join(f"(global-name {sb(n)})" for n in MACH) + ")",
+        "(deny mach-register)", "(deny appleevent-send)", "(deny lsopen)", "(deny job-creation)", "(deny user-preference*)",
+        "(deny process-info*)", "(allow process-info* (target self))", "(deny signal)", "(allow signal (target self))",
+        '(deny iokit-open (iokit-user-client-class "IOHIDParamUserClient"))', ""])
+
+
+def blend_stamp(p):
+    st = os.stat(p)
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def blender_script_ask(a):
+    """Код остаётся у службы, на сервер и в кнопку — только его хэш и сводка."""
+    if not os.access(SANDBOX, os.X_OK):
+        raise Refuse("на этом Mac нет sandbox-exec — без песочницы чужой код не запускаю")
+    body, extra, lines = a["code"].encode("utf-8", "replace"), {}, a["code"].strip().splitlines()
+    if not lines:
+        raise Refuse("код пустой")
+    h = sha(body)
+    text = [f"Код для Blender: строк {len(lines)}, {len(body) / 1024:.1f} КБ, sha256 {h[:12]}"]
+    if a.get("file"):
+        p = blend_file(a)[0]
+        extra["stamp"] = blend_stamp(p)
+        text.append(f"Исходный файл: {p}")
+    text.append(f"Песочница: без сети, пишет только в свою папку. В фоне, до {JOB_HOURS} ч.")
+    text += ["Первые строки:"] + [plain(x, 100) for x in lines[:12]]
+    for old in glob.glob(os.path.join(CODE, "*.py")):
+        if time.time() - os.path.getmtime(old) > 86400:
+            os.unlink(old)
+    private(os.path.join(CODE, h + ".py"), body)
+    return "\n".join(text), {"sha": h, **extra}
+
+
+def blender_script(a):
+    if "sha" not in a or "code" in a:
+        raise Refuse("код запускается только кнопкой")
+    if not os.access(SANDBOX, os.X_OK):
+        raise Refuse("на этом Mac нет sandbox-exec — без песочницы чужой код не запускаю")
+    try:
+        body = open(os.path.join(CODE, a["sha"] + ".py"), "rb").read()
+    except OSError:
+        raise Refuse("этого кода у службы уже нет — пришлите ещё раз")
+    if sha(body) != a["sha"]:
+        raise Refuse("код на диске не тот, что на кнопке, — не запускаю")
+    blend = ""
+    if a.get("file"):
+        blend = blend_file(a)[0]
+        if blend_stamp(blend) != a.get("stamp"):
+            raise Refuse("исходный .blend изменился после просьбы — попросите ещё раз")
+
+    def prep(d):
+        for x in ("tmp", "home"):
+            os.mkdir(os.path.join(d, x), 0o700)
+        private(os.path.join(d, "kod.py"), body)
+        private(os.path.join(d, "pesochnitsa.sb"), profile(d, blend))
+
+    # -Y — скрипты внутри .blend не запускать; --factory-startup — без настроек и дополнений владельца
+    j = job_start(f"Код Blender {a['sha'][:12]}", [SANDBOX, "-f", "{job}/pesochnitsa.sb", BLENDER, "-b", "--factory-startup", "-Y",
+                                                   *([blend] if blend else []), "--python-exit-code", "1", "--python", "{job}/kod.py"],
+                  env={"PATH": "/usr/bin:/bin", "HOME": "{job}/home", "TMPDIR": "{job}/tmp", "OUT": "{out}", "LANG": "en_US.UTF-8"}, prep=prep)
+    return f"Запустил: {j['title']}. Задача {j['id']}, идёт в фоне. Ход — job_status, о конце придёт сообщение.", []
+
+
+# --- сборка программ ---
+def app_changed(name):
+    """Когда последний раз меняли исходники (без dist, .build и .git). 0 — папки нет."""
+    root, last = APPS[name]["dir"], 0
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if not (d == root and x in ("dist", ".build", ".git"))]
+        for f in files:
+            try:
+                last = max(last, int(os.lstat(os.path.join(d, f)).st_mtime))
+            except OSError:
+                pass
+    return last
+
+
+def app_builds(a):
+    out = []
+    for n in APPS:
+        t = app_changed(n)
+        out.append(f"{n}: " + (f"папку меняли {time.strftime('%d.%m.%Y %H:%M', time.localtime(t))}" if t else "папки на этом Mac нет"))
+    return "Умею собирать:\n" + "\n".join(out), []
+
+
+def app_build_ask(a):
+    if a["name"] not in APPS:
+        raise Refuse("такой программы нет; есть: " + ", ".join(APPS))
+    if not re.fullmatch(r"\d{1,4}(\.\d{1,4}){0,3}", a["version"]):
+        raise Refuse("версия — цифры и точки, например 1.2.3")
+    t = app_changed(a["name"])
+    if not t:
+        raise Refuse("папки этой программы на Mac нет")
+    return (f"Собрать программу «{a['name']}», версия {a['version']}\nПапку меняли: {time.strftime('%d.%m.%Y %H:%M', time.localtime(t))}\n"
+            f"Только сборка: без установки, выпуска и подписи ключами. В фоне, до {JOB_HOURS} ч."), {"stamp": str(t)}
+
+
+# Строка постоянная, значения приходят отдельными аргументами: $1 — исходная папка, $2 — копия, $3 — команда, $4 — версия, $5 — out
+BUILD = """set -euo pipefail
+/usr/bin/rsync -a --exclude '/dist' --exclude '/.build/*' "$1/" "$2/"
+cd "$2"; "$3" "$4"
+[ -d dist ] || { echo "сборка кончилась, а папки dist нет"; exit 1; }
+mv dist/* "$5/"; cd /; rm -rf "$2"
+"""
+
+
+def app_build(a):
+    app_build_ask(a)
+    if str(app_changed(a["name"])) != a.get("stamp"):
+        raise Refuse("папку программы меняли после просьбы — попросите ещё раз")
+    r = APPS[a["name"]]
+    # HOME внутри задачи: ключи подписи и настройки владельца сборке не видны — подпись получается временная
+    j = job_start(f"Сборка {a['name']} {a['version']}", ["/bin/bash", "-c", BUILD, "sborka", r["dir"], "{job}/src", r["cmd"], a["version"], "{out}"],
+                  env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "{job}/home", "TMPDIR": "{job}/tmp", "LANG": "en_US.UTF-8"},
+                  prep=lambda d: [os.mkdir(os.path.join(d, x), 0o700) for x in ("tmp", "home", "src")])
+    return f"Запустил: {j['title']}. Задача {j['id']}, идёт в фоне. Ход — job_status, о конце придёт сообщение.", []
+
+
 def job_status(a):
     js = [j for j in jobs() if not a.get("id") or j["id"] == a["id"]]
     if not js:
         return ("Долгих задач ещё не было." if not a.get("id") else f"Задачи {a['id']} нет."), []
     out = []
     for j in (js[-1:] if a.get("id") else js[-5:]):
-        n = len(os.listdir(job_path(j["id"], "out")))
+        n = sum(map(len, job_out(j["id"])))
         out.append(f"{j['id']} · {j['title']} · {j['state']} · {round(((j.get('end') or time.time()) - j['t']) / 60, 1)} мин · файлов {n}"
                    + (f" из {j['total']}" if j.get("total") else ""))
     last = js[-1]
@@ -567,8 +777,9 @@ def job_files(a):
     d = job_path(a["id"], "out")
     if not os.path.isdir(d):
         raise Refuse(f"задачи {a['id']} нет")
-    fs = sorted(os.path.join(d, f) for f in os.listdir(d) if not f.startswith("."))
-    return f"Файлов: {len(fs)}, папка на mini: {d}", [f for f in fs if os.path.getsize(f) <= 25 * 2**20][:10]
+    fs, dirs = job_out(a["id"])
+    return (f"Файлов: {len(fs)}, папка на mini: {d}" + (f"\nПапки и программы: {', '.join(dirs)}" if dirs else ""),
+            [f for f in fs if os.path.getsize(f) <= 25 * 2**20][:10])
 
 
 def job_stop(a):
