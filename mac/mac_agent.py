@@ -35,16 +35,19 @@ Claude — через сервер, без VPN (С-308, 2026-12-24): Anthropic �
   MAC_RELAY      адрес, например https://<домен>/api/mac
   ROUTER_SECRETS файл доступов: строка «ключ агента роутера: `…`» (ключ общий с агентом роутера)
   CLAUDE_AI      папка Claude_AI
+  MAC_MODEL, MAC_EFFORT  модель и усилие нейросети; не заданы — как настроено в Claude Code на этом Mac
 Проверка без сервера: mac_agent.py --local "текст задачи"
 Проверка посредника: mac_agent.py --proxy-check — откуда видят Mac Anthropic (через сервер) и остальные сайты
 
 «Фото» (С-312, 2026-12-26): mac_agent.py --photos <действие> — раздел «Фото» ниже (osxphotos, AppleScript, чтение баз).
 Поиск, копии JPEG и листы-превью — в любой задаче; альбомы, избранное, ключевые слова, удаление в «Недавно удалённые» —
 только после кнопки «✅ Выполнять». Файлы владельцу: строки «SEND_FILE: путь» в ответе Claude → /api/mac/file → бот.
+Коннектор «Руки mini» (2026-12-27): программа отвечает — Claude получает её инструменты (mcp__mini-mcp__*). В режиме «узнать»
+браузер тогда только через её browser_*: что нельзя нажимать и открывать, там решает код. Не отвечает — всё как без неё.
 Разрешения macOS (один раз, руками) — программе, которую печатает «--photos check»: «Фото», «Съёмные тома»
 (медиатека на внешнем диске), «Автоматизация» (Фото, System Events), «Универсальный доступ» (только для удаления).
 """
-import glob, hashlib, json, os, re, select, shlex, shutil, socket, ssl, subprocess, sys, threading, time, urllib.parse, urllib.request
+import glob, hashlib, json, os, re, select, shlex, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 
 # Системный прокси не использовать: VPN на Mac (Shadowrocket) ставит его, пока включён, а urllib запоминает при первом
 # запросе — VPN выключили, и служба до перезапуска стучалась в пустоту «Connection refused» (С-308, 2026-12-24)
@@ -327,29 +330,116 @@ MODE_DO = ("\n\nРЕЖИМ ЭТОЙ ЗАДАЧИ: «выполнить». Вла
            "не получается, ничего не делай и опиши варианты). Проверь результат (экран «Вы записаны» и т. п.).")
 
 
+RUKI_URL = os.environ.get("RUKI_URL", "http://127.0.0.1:8791/run")
+RUKI_CONF = f"{HOME}/.config/ruki-mini"
+
+SYSTEM_RUKI = (
+    "\n\nКОННЕКТОР «РУКИ MINI»: инструменты mcp__mini-mcp__* — действия на этом Mac (состояние, браузер, рендер, сборка, медиатека). "
+    "Правки в нём ждут отдельной кнопки владельца, а выполнятся уже после конца этой задачи: не жди, скажи владельцу нажать её."
+)
+SYSTEM_HANDS = (
+    " БРАУЗЕР В ЭТОЙ ЗАДАЧЕ — только mcp__mini-mcp__browser_*; это важнее сказанного выше и в скиллах: инструменты mcp__chrome-agent__* и "
+    "mcp__yandex-agent__* сейчас закрыты. Яндекс Браузер — по умолчанию, Chrome агента — browser=chrome. browser_tabs — вкладки, "
+    "browser_open — открыть адрес, browser_read — страница с номерами uid, затем browser_click, browser_type, browser_key. "
+    "Отказ инструмента не обходи — передай владельцу причину. Нужно одно необратимое нажатие и владелец о нём просил — заполни страницу "
+    "в Яндекс Браузере, вызови browser_commit и закончи ответ, вкладку оставь открытой и не меняй: она нужна для нажатия."
+)
+
+
+def ruki_tools():
+    """Инструменты программы «Руки mini» → (ключ, имена). Нет ключа, не отвечает или ответила непонятно — ("", [])."""
+    try:
+        with open(f"{RUKI_CONF}/client.key") as f:
+            k = f.read().strip()
+        req = urllib.request.Request(ruki_mcp(), data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(),
+                                     headers={"Authorization": "Bearer " + k, "Content-Type": "application/json", "User-Agent": "mac-agent"})
+        r = json.loads(urllib.request.urlopen(req, timeout=5).read())
+        names = [t["name"] for t in r["result"]["tools"]]
+        if re.fullmatch(r"[\w-]{16,200}", k) and names and all(re.fullmatch(r"[a-z_]{1,60}", n) for n in names):
+            return k, names
+    except Exception as e:
+        log("«Руки mini» не подключены:", type(e).__name__)
+    return "", []
+
+
+def ruki_mcp():
+    return re.sub(r"/run$", "/mcp", RUKI_URL)
+
+
+def mcp_config(k):
+    """Временный файл с коннектором для нейросети (600): в командной строке ключ увидели бы все программы Mac."""
+    fd, path = tempfile.mkstemp(prefix="mini-mcp-", suffix=".json")    # mkstemp создаёт сразу с правами 600
+    with os.fdopen(fd, "w") as f:
+        json.dump({"mcpServers": {"mini-mcp": {"type": "http", "url": ruki_mcp(), "headers": {"Authorization": "Bearer " + k}}}}, f)
+    return path
+
+
 def run_task(text, confirmed=False):
+    if os.path.lexists(f"{RUKI_CONF}/pauza.json"):      # стоп-кран «Рук mini» — для всех действий на этом Mac
+        return False, "На Mac mini стоит пауза «Рук mini» — задачу не выполнял. Снять её: действие resume, владельцу придёт кнопка.", []
     yandex = yandex_open()
+    k, names = ruki_tools()
+    hands = not confirmed and "browser_read" in names   # «узнать»: браузер — через «Руки mini», где запреты держит код
     w = "/" + WORK   # правило с абсолютным путём пишется через «//»
     allowed = [f"Read({w}/**)", f"Edit({w}/**)", "Glob", "Grep", "WebSearch", "WebFetch", "Skill", "TodoWrite",
-               *[f"mcp__chrome-agent__{t}" for t in CHROME_TOOLS],
-               *([f"mcp__yandex-agent__{t}" for t in CHROME_TOOLS] if yandex else []),
+               *([] if hands else [f"mcp__chrome-agent__{t}" for t in CHROME_TOOLS]),
+               *([f"mcp__yandex-agent__{t}" for t in CHROME_TOOLS] if yandex and not hands else []),
+               *[f"mcp__mini-mcp__{n}" for n in names],
                f"Bash({CHROME_START} --fon)"]
     denied = [f"Read({w}/04_Системные файлы/06_Доступы/**)", "mcp__chrome-agent__upload_file", "mcp__yandex-agent__upload_file",
               # правила не трогает: вредный текст с сайта не должен закрепиться в них для всех агентов
               f"Edit({w}/04_Системные файлы/**)", f"Edit({w}/**/CLAUDE.md)", f"Edit({w}/CLAUDE.md)",
               f"Edit({w}/**/AGENTS.md)", f"Edit({w}/AGENTS.md)", f"Edit({w}/.машина.md)", f"Edit({w}/.stignore)",
-              f"Edit({w}/.claude/**)", f"Edit({w}/.agents/**)"]
+              f"Edit({w}/.claude/**)", f"Edit({w}/.agents/**)", f"Read(/{RUKI_CONF}/**)"]
+    if hands:   # запрет, а не только «не разрешено»: в настройках Claude Code на Mac они могут быть разрешены
+        denied += ["mcp__chrome-agent", "mcp__yandex-agent"]
     pc = photos_cmd()   # «Фото» (С-312): чтение и копии — всегда, правки — только после кнопки «✅ Выполнять»
     allowed += [f"Bash({pc} {op}:*)" for op in PHOTOS_READ + (PHOTOS_WRITE if confirmed else ())]
     allowed.append(f"Read(/{os.path.realpath(EXPORT_DIR)}/**)")   # посмотреть свой лист-превью или копию
-    system = SYSTEM + (SYSTEM_YANDEX if yandex else "") + system_photos(confirmed) + (MODE_DO if confirmed else MODE_ASK)
-    cmd = [claude_bin(), "-p", text, "--output-format", "json", "--append-system-prompt", system,
-           "--permission-mode", "default", "--allowedTools", *allowed, "--disallowedTools", *denied]
-    env = {k: v for k, v in os.environ.items() if k not in ("ROUTER_SECRETS", "MAC_PHOTOS_DO")}
+    system = (SYSTEM + (SYSTEM_YANDEX if yandex else "") + system_photos(confirmed) + (SYSTEM_RUKI if names else "")
+              + (SYSTEM_HANDS if hands else "") + (MODE_DO if confirmed else MODE_ASK))
+    env = {k_: v for k_, v in os.environ.items() if k_ not in ("ROUTER_SECRETS", "MAC_PHOTOS_DO")}
     if confirmed:
         env["MAC_PHOTOS_DO"] = "1"
     # «Не спать» запускает скрипт с коротким PATH — без Homebrew не находится npx для Chrome агента (MCP)
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    mcp, own_chrome = "", False
+    try:
+        if names:
+            mcp = mcp_config(k)
+            denied.append(f"Read(/{os.path.realpath(mcp)})")
+        own_chrome = chrome_open()
+        ok, text, note = ENGINE(text, system, allowed, denied, env, mcp)
+    finally:
+        if mcp:
+            os.unlink(mcp)
+        if own_chrome:
+            chrome_close()
+    text, files, bad = split_send_files(text)
+    if bad:
+        text += "\n\nФайлы: " + "; ".join(bad)
+    return ok, (text or ("Файлы ниже." if files else "Пустой ответ.")) + ("" if ok else note), files
+
+
+# --- движок: какая нейросеть выполняет задачу. Сменить — написать такую же функцию и поставить её в ENGINE ---
+def engine_args():
+    """Модель и усилие из настроек; не заданы или написаны странно — не передаём, решает сам Claude Code."""
+    out = []
+    for flag, name, rule in (("--model", "MAC_MODEL", r"[A-Za-z0-9][\w.\[\]-]{0,79}"), ("--effort", "MAC_EFFORT", r"[a-z]{2,10}")):
+        v = os.environ.get(name, "").strip()
+        if re.fullmatch(rule, v):
+            out += [flag, v]
+        elif v:
+            log(f"{name}: значение не годится — не использую")
+    return out
+
+
+def engine_claude(text, system, allowed, denied, env, mcp):
+    """Claude Code без окна. mcp — файл с коннектором или "". → (ok, ответ, приписка на случай неудачи)."""
+    cmd = [claude_bin(), "-p", text, *(["--mcp-config", mcp] if mcp else []), *engine_args(),
+           "--output-format", "json", "--append-system-prompt", system,
+           "--permission-mode", "default", "--allowedTools", *allowed, "--disallowedTools", *denied]
+    env = dict(env)
     for v in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
         env.pop(v, None)
     # С-308: Claude — к Anthropic через сервер (без VPN); сервер не пустил — напрямую, сработает при включённом VPN
@@ -362,14 +452,10 @@ def run_task(text, confirmed=False):
             env["HTTPS_PROXY"] = env["https_proxy"] = f"http://127.0.0.1:{port}"
             env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
     fails0 = proxy["fails"]
-    own_chrome = chrome_open()
     try:
         p = subprocess.run(cmd, cwd=WORK, env=env, capture_output=True, text=True, timeout=TASK_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return False, "Mac думал дольше 15 минут — остановил. Попробуйте разбить задачу.", []
-    finally:
-        if own_chrome:
-            chrome_close()
+        return False, "Mac думал дольше 15 минут — остановил. Попробуйте разбить задачу.", ""
     if why:
         note = (f"\n\nСервер не пропускает запросы к Claude ({why}), а напрямую с домашнего адреса Anthropic не пускает. "
                 "Проверьте сервер или включите VPN на Mac и повторите.")
@@ -381,13 +467,12 @@ def run_task(text, confirmed=False):
         out = json.loads(p.stdout)
     except Exception:
         log("плохой ответ claude", p.returncode, p.stdout[-400:], p.stderr[-400:])
-        return False, "Claude на Mac не ответил: " + (p.stderr.strip() or p.stdout.strip())[-500:] + note, []
+        return False, "Claude на Mac не ответил: " + (p.stderr.strip() or p.stdout.strip())[-500:], note
     log("готово", "cost", out.get("total_cost_usd"), "turns", out.get("num_turns"))
-    ok = not out.get("is_error")
-    text, files, bad = split_send_files((out.get("result") or "").strip())
-    if bad:
-        text += "\n\nФайлы: " + "; ".join(bad)
-    return ok, (text or ("Файлы ниже." if files else "Пустой ответ.")) + ("" if ok else note), files
+    return not out.get("is_error"), (out.get("result") or "").strip(), note
+
+
+ENGINE = engine_claude
 
 
 def upload_files(hdr, cid, files):
@@ -1157,13 +1242,10 @@ def applet_alive():
     return subprocess.run(["pgrep", "-f", APPLET], capture_output=True).returncode == 0
 
 
-RUKI_URL = os.environ.get("RUKI_URL", "http://127.0.0.1:8791/run")
-
-
 def ruki_run(t):
     """Готовое действие «Рук mini» (С-313): без Claude, разрешения macOS — у программы «Руки mini». → (ok, текст, файлы)."""
     try:
-        k = open(f"{HOME}/.config/ruki-mini/button.key").read().strip()
+        k = open(f"{RUKI_CONF}/button.key").read().strip()
         body = json.dumps({**t["ruki"], "confirmed": bool(t.get("confirmed")), "src": "бот",
                            "id": t.get("id"), "ts": t.get("ts")}, ensure_ascii=False).encode()   # по ним кнопка срабатывает один раз
         req = urllib.request.Request(RUKI_URL, data=body, headers={"X-Ruki-Key": k, "Content-Type": "application/json"})
