@@ -20,7 +20,7 @@ TOOLS = "Вид: mac_cmd.py run <инструмент> имя=значение �
 
 
 def call(path, data=None, timeout=15):
-    req = urllib.request.Request(URL + path, data=None if data is None else json.dumps(data).encode(),
+    req = urllib.request.Request(URL + path, data=None if data is None else json.dumps(data, ensure_ascii=False).encode("utf-8", "replace"),
                                  headers={"Content-Type": "application/json"})
     try:
         return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
@@ -28,6 +28,11 @@ def call(path, data=None, timeout=15):
         return json.loads(e.read() or b"{}")
     except OSError as e:
         return {"ok": False, "text": f"Служба связи с Mac на сервере не отвечает ({e})."}
+
+
+def short(name, v):
+    """Аргумент для строки задачи (она видна в status и журналах): введённый текст и код — только длиной."""
+    return f"{name}=({len(v)} зн.)" if name in ("text", "code", "sql") or len(v) > 80 else f"{name}={v}"
 
 
 def main():
@@ -53,7 +58,7 @@ def main():
             print(f"Аргумент «{bad[0]}» — нужен вид имя=значение.\n{TOOLS}")
             return sys.exit(2)
         args = dict(x.split("=", 1) for x in a[2:])
-        r = call("/mac/enqueue", {"text": f"Руки mini: {a[1]} " + " ".join(a[2:]), "chat": os.environ.get("MAC_CHAT", ""),
+        r = call("/mac/enqueue", {"text": f"Руки mini: {a[1]} " + " ".join(short(*x) for x in args.items()), "chat": os.environ.get("MAC_CHAT", ""),
                                   "src": "бот", "quiet": True, "ruki": {"tool": a[1], "args": args}})
         if r.get("ok"):
             r = call(f"/mac/wait?id={r['id']}&sec=100", timeout=115)
