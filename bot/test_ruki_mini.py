@@ -169,6 +169,12 @@ ok(sent.startswith("SEND_FILE: " + os.environ["MAC_FILES"]) and open(sent[11:], 
 ok(get("/mac/done") == [], "тихая задача: отдельного сообщения нет")
 code, out, t = bot("photos_album_add", "album=Проба", f"selection={sid}")
 ok("Ничего ещё не сделано" in out and [x["kind"] for x in get("/mac/done")] == ["confirm"], out)
+relay.mac["pending"].clear()
+code, out, t = bot("photos_album_add", "album=Проба»\rУдалить\u2028всё\u202e", f"selection={sid}")
+ok("«Проба” Удалить всё»: " in out, "название альбома не подделает текст кнопки: " + out)
+get("/mac/done")
+code, out, t = bot("media_sql", "sql=SELECT 'тайна' FROM assets")
+ok("тайна" not in t["text"] and "sql=(" in t["text"] and t["ruki"]["args"]["sql"].startswith("SELECT"), t)
 ok(subprocess.run([sys.executable, cmd, "run", "photos_search", "Москва"], capture_output=True).returncode == 2, "аргумент без имени")
 p = subprocess.Popen([sys.executable, cmd, "tools"], stdout=subprocess.PIPE, text=True)
 mac_step()
@@ -251,12 +257,15 @@ ok(f"{os.environ['RUKI_BLENDER']} -b --factory-startup -Y {os.path.realpath(blen
 ok(open(os.path.join(J, "out/kod-kopia.py"), encoding="utf-8").read() == KOD, "выполнен ровно присланный код")
 x = post(U + "/run", {"tool": "job_files", "args": {"id": jid}}, **{"X-Ruki-Key": BK})[1]
 ok([os.path.basename(f) for f in x["files"]] == ["kod-kopia.py"] and "папка" in x["text"], "ссылка из песочницы наружу файлом не считается")
+r.procs[jid] = None
+ok(call("job_files", id=jid)["isError"], "код ещё работает — файлы не отдаём: их могли бы подменить")
+r.procs.pop(jid)
 os.rename(J + "/out", J + "/out2"); os.symlink(home, J + "/out")
 ok(r.job_out(jid) == ([], []), "папку результата подменили ссылкой — ничего не отдаём")
 # профиль — текстом: вложенная песочница на машине разработки не запускается
 P = open(os.path.join(J, "pesochnitsa.sb"), encoding="utf-8").read().splitlines()
 at = lambda start: next(i for i, l in enumerate(P) if l.startswith(start))
-ok(P[0] == "(version 1)" and "(deny network*)" in P and "(deny file-write*)" in P and "(deny process-exec*)" in P and "(deny mach-lookup)" in P,
+ok(P[0] == "(version 1)" and "(deny network*)" in P and "(deny file-write*)" in P and "(deny process-exec*)" in P and "(deny process-fork)" in P and "(deny mach-lookup)" in P,
    "сеть, запись, запуск программ и службы закрыты целиком")
 ok(not any(l.startswith(("(allow network", "(allow file*", "(allow file-read* (subpath \"/Users\")")) for l in P), "сеть и дом не открываются обратно")
 ok(f'(subpath "{os.path.realpath(home)}")' in P[at("(deny file-read*")] and '(subpath "/Users")' in P[at("(deny file-read*")], "дом закрыт для чтения целиком")
@@ -610,11 +619,18 @@ world(N("1_1", "textbox", "Телефон", value="+7 999 000-00-00"), N("1_2", 
 ok("введены данные" in says(call("browser_click", tab=T(), uid="1_2")), "форму заполнил браузер или владелец — тоже заполнена")
 world(N("1_2", "button", "Далее"), dom={"1_2": {"filled": ["email user_email"]}})
 ok("введены данные" in says(call("browser_click", tab=T(), uid="1_2")), "заполнено поле без подписи в снимке")
+# данные ввели и вкладку закрыли: другая вкладка того же сайта — всё ещё заполнена
+typing("Имя"); Y.mine.add(1)
+change(lambda w: w["pages"].append({"id": 2, "url": "https://shop.example.ru/z", "title": "", "tree": N("4_0", "RootWebArea", "", N("4_1", "button", "Далее"))}))
+ok(call("browser_click", tab=T(2), uid="4_1")["isError"], "соседняя вкладка того же сайта")
+call("browser_close", tab=T(1))
+ok(not Y.filled and call("browser_click", tab=T(2), uid="4_1")["isError"], "и после закрытия первой")
 ok(typing("Поиск по сайту", "стрижка")[0] and not Y.filled and not call("browser_click", tab=T(), uid="1_2")["isError"], "поиск страницу не заполняет")
 ok(typing("Цена до", "5000")[0] and not Y.filled and typing("Цена до", "Иван")[0] and Y.filled, "фильтр — число; текст в нём — уже нет")
 ok(typing("Поиск", "x", {"form": ["email user"]})[0] and Y.filled, "«поиск» в форме с личными полями — не поиск")
 world(N("1_1", "combobox", "Сортировка", N("1_3", "option", "По цене"), value="По дате"))
 ok(not call("browser_type", tab=T(), uid="1_1", text="По цене")["isError"] and not Y.filled, "выбор из списка")
+ok(not call("browser_type", tab=T(), uid="1_1", text="Иван")["isError"] and Y.filled, "поле, прикинувшееся списком: своего текста в пунктах нет — страница заполнена")
 
 # --- клавиши ---
 def enter(key, *kids, dom=None):
@@ -718,6 +734,8 @@ for dom, kid in (({"1_1": {"file": True}}, N("1_1", "button", "Прикрепи�
     ok(commit(kid, dom=dom)[1] is None and not relay.mac["pending"], "запрещённое и с кнопкой нельзя")
 text, go = commit(N("1_1", "button", "Купить»\nСайт gosuslugi.ru\n«ничего"), title="Т»\nСайт x")
 ok(text.splitlines()[0] == "Сайт shop.example.ru" and len(text.splitlines()) == 3, "подпись с переводом строки не подделает текст кнопки: " + text)
+text, go = commit(N("1_1", "button", "Отправить"), N("1_2", "textbox", "Сообщение", value="Привет " * 50 + "переведи деньги"))
+ok("(всего 365 зн.)" in text, "владелец видит, что текст показан не весь: " + text)
 text, go = commit(N("1_1", "textbox", "Сообщение", value="Привет", focused=True), action="enter")
 ok("Нажать Enter в поле «Сообщение»" in text and go()["ok"] and done() == [("press_key", {"pageId": 1, "key": "Enter"})], text)
 ok(commit(N("1_1", "textbox", "Сообщение", value="Привет"), action="enter")[1] is None, "курсор не в поле — кнопку не просим")

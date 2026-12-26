@@ -367,8 +367,8 @@ def photos_text(name, args):
         raise Refuse("подборка старше 48 часов — соберите лист-превью заново")
     n = len(uuids)
     what = {"photos_delete": f"Удалить в «Недавно удалённые»: {n}",
-            "photos_album_add": f"Добавить в альбом «{args.get('album')}»: {n}",
-            "photos_keyword_add": f"Ключевое слово «{args.get('keyword')}» — снимков: {n}",
+            "photos_album_add": f"Добавить в альбом {quote(args.get('album'), 200)}: {n}",
+            "photos_keyword_add": f"Ключевое слово {quote(args.get('keyword'), 200)} — снимков: {n}",
             "photos_favorite": ("Снять избранное: " if args.get("off") else "Отметить избранным: ") + str(n)}[name]
     lines = [what]
     if sel:
@@ -376,7 +376,7 @@ def photos_text(name, args):
         pos = {u: i for i, u in enumerate(sel["uuids"])}
         for u in uuids[:5]:
             it = sel["items"][pos[u]]
-            lines.append(f"№ {pos[u] + 1} · {it.get('дата', '')} · {it.get('файл', '')}")
+            lines.append(f"№ {pos[u] + 1} · {plain(it.get('дата', ''), 40)} · {plain(it.get('файл', ''), 100)}")
         if n > 5:
             lines.append(f"и ещё {n - 5}")
     if name == "photos_delete":
@@ -998,8 +998,8 @@ class Browser:
 
     def is_filled(self, pid, url, tree, d):
         """В страницу уже ввели данные: через эту службу или видно по самим полям."""
-        return (pid in self.filled or time.time() - self.hosts.get(site(url), 0) < 2 * 3600 or any(person(x) for x in d.get("filled") or [])
-                or any(n["role"] in FIELDS and n["value"] and not n["options"] and (person(n["name"] + " " + n["desc"]) or contact(n["value"]))
+        return (pid in self.filled or site(url) in self.filled.values() or time.time() - self.hosts.get(site(url), 0) < 2 * 3600 or any(person(x) for x in d.get("filled") or [])
+                or any(n["role"] in FIELDS and n["value"] and n["value"] not in n["options"] and (person(n["name"] + " " + n["desc"]) or contact(n["value"]))
                        for n in tree.all))
 
     def do(self, pid, name, **args):
@@ -1079,7 +1079,7 @@ class Tree:
         val = j.get("value", j.get("valuetext"))
         n = {"uid": str(j.get("id") or ""), "role": role, "name": str(j.get("name") or ""), "desc": str(j.get("description") or ""),
              "value": "" if val is None else str(val), "up": up, "kids": [], "raw": j, "shut": False,
-             "options": any(k.get("role") in ("option", "MenuListPopup", "listbox") for k in kids if isinstance(k, dict))}
+             "options": set()}     # названия пунктов, если это список
         if role == "RootWebArea" and up:
             url = j.get("url") or ""
             n["shut"] = url not in ("about:blank", "about:srcdoc") and bool(closed(url, dns=False))
@@ -1088,6 +1088,8 @@ class Tree:
             self.uid[n["uid"]] = n
         if not n["shut"]:
             n["kids"] = [self.add(k, n) for k in kids if isinstance(k, dict)]
+            for k in n["kids"]:
+                n["options"] |= ({k["name"]} if k["role"] == "option" else k["options"] if k["role"] in ("MenuListPopup", "listbox") else set())
         return n
 
     def node(self, uid):
@@ -1323,7 +1325,7 @@ def browser_type(a):
         if n["raw"].get("disabled") or n["raw"].get("readonly") or not (n["role"] in FIELDS or d.get("edit")):
             raise Refuse("это не поле для ввода")
         field_stop(n, d, v)
-        if not n["options"] and not is_search(n, d) and not is_filter(n, d, v):
+        if v not in n["options"] and not is_search(n, d) and not is_filter(n, d, v):
             b.filled[pid] = site(p["url"])      # до ввода: ответ может не прийти, а текст уже в поле
         b.do(pid, "fill", uid=n["uid"], value=v)
         return b.said(f"Ввёл {len(v)} зн. в поле {quote(label(n, d))}."
@@ -1408,7 +1410,8 @@ def browser_close(a):
         if pid in b.pages():
             raise Refuse("последнюю вкладку браузер не закрывает")
         b.mine.discard(pid)
-        b.filled.pop(pid, None)
+        if pid in b.filled:                     # сайт мог запомнить введённое: в новой вкладке осторожность та же
+            b.hosts[b.filled.pop(pid)] = time.time()
         return b.said("Закрыл вкладку."), []
 
 
@@ -1464,7 +1467,8 @@ def browser_commit_ask(a):
         typed = []
         for role, name, val in look["fields"]:
             if role in FIELDS and val:
-                typed.append(f"{quote(name or 'поле', 40)} — " + ("[скрыто]" if secret(name) or card(val) else quote(val, 40)))
+                typed.append(f"{quote(name or 'поле', 40)} — " + ("[скрыто]" if secret(name) or card(val) else
+                                                               quote(val, 60) + (f" (всего {len(val)} зн.)" if len(val) > 60 else "")))
             elif val in ("True", "выбрано"):
                 typed.append(f"выбрано {quote(name, 40)}")
         if typed:
@@ -1630,7 +1634,7 @@ def blend_file(a):
 
 def blender_render_ask(a):
     p, f, t = blend_file(a)
-    return f"Рендер Blender: {os.path.basename(p)}, кадры {f}–{t}\nФайл: {p}\nИдёт в фоне, до {JOB_HOURS} ч.", {}
+    return f"Рендер Blender: {plain(os.path.basename(p), 100)}, кадры {f}–{t}\nФайл: {plain(p, 400)}\nИдёт в фоне, до {JOB_HOURS} ч.", {}
 
 
 def blender_render(a):
@@ -1677,7 +1681,7 @@ def profile(job, blend=""):
         "(deny file-write*)",
         f"(allow file-write* {sub(own)} {lit(['/dev/null', '/dev/tty', '/dev/dtracehelper'])})",
         f"(deny file-write* {lit(own)})",      # сами папки не переименовать и не подменить ссылкой
-        "(deny process-exec*)", f"(allow process-exec* {sub([app])})",
+        "(deny process-fork)", "(deny process-exec*)", f"(allow process-exec* {sub([app])})",
         "(deny mach-lookup)", "(allow mach-lookup " + " ".join(f"(global-name {sb(n)})" for n in MACH) + ")",
         "(deny mach-register)", "(deny appleevent-send)", "(deny lsopen)", "(deny job-creation)", "(deny user-preference*)",
         "(deny process-info*)", "(allow process-info* (target self))", "(deny signal)", "(allow signal (target self))",
@@ -1701,7 +1705,7 @@ def blender_script_ask(a):
     if a.get("file"):
         p = blend_file(a)[0]
         extra["stamp"] = blend_stamp(p)
-        text.append(f"Исходный файл: {p}")
+        text.append(f"Исходный файл: {plain(p, 400)}")
     text.append(f"Песочница: без сети, пишет только в свою папку. В фоне, до {JOB_HOURS} ч.")
     text += ["Первые строки:"] + [plain(x, 100) for x in lines[:12]]
     for old in glob.glob(os.path.join(CODE, "*.py")):
@@ -1818,6 +1822,8 @@ def job_files(a):
     d = job_path(a["id"], "out")
     if not os.path.isdir(d):
         raise Refuse(f"задачи {a['id']} нет")
+    if a["id"] in procs and os.path.exists(job_path(a["id"], "pesochnitsa.sb")):   # чужой код ещё работает и мог бы подменить файл ссылкой
+        raise Refuse("код ещё выполняется — файлы можно забрать, когда закончит (job_status)")
     fs, dirs = job_out(a["id"])
     return (f"Файлов: {len(fs)}, папка на mini: {d}" + (f"\nПапки и программы: {', '.join(dirs)}" if dirs else ""),
             [f for f in fs if os.path.getsize(f) <= 25 * 2**20][:10])
@@ -2000,7 +2006,8 @@ class H(BaseHTTPRequestHandler):
         self.send(405)
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        n = self.headers.get("Content-Length") or "0"
+        n = int(n) if re.fullmatch(r"[0-9]{1,9}", n) else MAX_BODY + 1
         if n > MAX_BODY:
             self.close_connection = True
             return self.send(413)
