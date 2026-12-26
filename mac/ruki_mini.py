@@ -363,6 +363,8 @@ def photos_text(name, args):
         raise Refuse(str(e))
     if len(uuids) > A.PHOTOS_MAX:
         raise Refuse(f"больше {A.PHOTOS_MAX} объектов за раз нельзя")
+    if name == "photos_delete" and A.screen_locked():
+        raise Refuse(A.LOCKED)
     if name == "photos_delete" and time.time() - float(sel.get("t") or 0) > A.SELECTION_TTL:
         raise Refuse("подборка старше 48 часов — соберите лист-превью заново")
     n = len(uuids)

@@ -970,11 +970,14 @@ AS_KEY = '''on run argv
     end if
   end tell
 end run'''
+# пустые служебные альбомы — и этот, и оставшиеся от прошлых отказов; альбомы владельца и непустые не трогаем
 AS_ALBUM_DELETE = '''on run argv
   tell application "Photos"
-    if exists album (item 1 of argv) then
-      if (count of media items of album (item 1 of argv)) is 0 then delete album (item 1 of argv)
-    end if
+    repeat with n in (get name of (every album whose name starts with "Clodex удаление "))
+      try
+        if (count of media items of album (n as text)) is 0 then delete album (n as text)
+      end try
+    end repeat
   end tell
 end run'''
 
@@ -987,9 +990,24 @@ def dialog_ok(texts, expected):
     return int(nums[0]) == expected if nums else expected == 1
 
 
+LOCKED = ("экран Mac заблокирован, а «Фото» спрашивает «Удалить?» в окне — под блокировкой его не подтвердить. Разблокируйте экран "
+          "(можно через «Общий экран») и попросите ещё раз; ничего не удалено")
+
+
+def screen_locked():
+    """Заблокирован ли экран этого Mac. Не узнали — считаем, что нет: дальше удаление само остановится, не увидев окна."""
+    try:
+        out = subprocess.run(["/usr/sbin/ioreg", "-n", "Root", "-d1"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(re.search(r'"CGSSessionScreenIsLocked"\s*=\s*(Yes|true|1)', out))
+
+
 def photos_delete(uuids):
     """В «Недавно удалённые» ровно эти объекты: служебный альбом → выделить всё → выделение = подборка? → Cmd+Delete →
     в окне то же число? → подтвердить; иначе отмена. Итог проверяется по базе «Фото»."""
+    if screen_locked():
+        raise PhotosError(LOCKED)
     album = f"Clodex удаление {stamp()}"
     applescript(AS_ALBUM_ADD, [album, *uuids], timeout=600)
     want = {u.upper() for u in uuids}
@@ -1011,7 +1029,7 @@ def photos_delete(uuids):
         if deleted >= want:
             break
     try:
-        applescript(AS_ALBUM_DELETE, [album])
+        applescript(AS_ALBUM_DELETE)
     except PhotosError:
         pass
     return len(deleted & want), len(want), album

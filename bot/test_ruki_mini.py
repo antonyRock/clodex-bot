@@ -126,6 +126,10 @@ ok(call("photos_delete", selection="20200101-000000")["isError"] and not relay.m
 selection(time.time() - 49 * 3600)
 ok(call("photos_delete", selection=sid)["isError"] and not relay.mac["pending"], "старая подборка — нет кнопки")
 selection(time.time())
+r.agent().screen_locked = lambda: True
+x = call("photos_delete", selection=sid, only="2")
+ok(x["isError"] and "заблокирован" in x["content"][0]["text"] and not relay.mac["pending"], "экран заблокирован — отказ сразу, без кнопки")
+r.agent().screen_locked = lambda: False
 a = call("photos_delete", selection=sid, only="2")
 ok(not a["isError"] and "Ничего ещё не сделано" in a["content"][0]["text"], a)
 ok(not relay.mac["queue"], "до кнопки на Mac ничего не ушло")

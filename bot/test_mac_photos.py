@@ -102,6 +102,16 @@ def fake_as(selected, dialog):
 
 m.query = lambda args: [{"uuid": U[0], "intrash": True}, {"uuid": U[1], "intrash": True}]
 m.time.sleep = lambda s: None
+_run = m.subprocess.run
+for out, locked in (('"CGSSessionScreenIsLocked"=Yes', True), ('"CGSSessionScreenIsLocked"=No', False), ("", False)):
+    m.subprocess.run = lambda *a, **k: m.subprocess.CompletedProcess(a, 0, stdout=out, stderr="")
+    eq(m.screen_locked(), locked, f"экран: {out}")
+m.subprocess.run = _run
+m.screen_locked = lambda: True
+m.applescript = fake_as([U[0], U[1]], "Удалить 2 объекта?")
+raises(lambda: m.photos_delete([U[0], U[1]]), "экран заблокирован", "заблокирован")
+eq(calls, [], "под блокировкой «Фото» не трогаем")
+m.screen_locked = lambda: False
 m.applescript = fake_as([U[0], U[1], U[2]], "Удалить 2 объекта?")
 raises(lambda: m.photos_delete([U[0], U[1]]), "выделилось лишнее", "выделилось не то")
 eq([c for c in calls if c[0] in (m.AS_DELETE_ASK, m.AS_KEY)], [], "до Cmd+Delete не дошло")
