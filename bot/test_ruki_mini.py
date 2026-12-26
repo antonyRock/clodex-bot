@@ -482,10 +482,13 @@ for u in ("https://mail.yandex.ru/", "https://yandex.ru/mail/x", "https://e.mail
           "https://www.gosuslugi.ru/x", "https://esia.gosuslugi.ru", "https://gosuslugi71.ru", "https://госуслуги.рф", "https://lkfl2.nalog.ru", "https://online.sberbank.ru",
           "https://sber.ru", "https://www.tbank.ru", "https://alfabank.ru", "https://online.vtb.ru", "https://bank.yandex.ru", "https://pay.yandex.ru", "https://yoomoney.ru",
           "https://www.paypal.com/x", "https://checkout.stripe.com", "https://shop.ru/checkout", "https://shop.ru/cart/payment/1", "https://shop.ru/#/checkout",
-          "https://shop.ru/%63heckout", "https://shop.ru/pay", "https://pay.shop.ru/", "https://банк-пример.рф"):
+          "https://shop.ru/%63heckout", "https://shop.ru/pay", "https://pay.shop.ru/", "https://банк-пример.рф", "https://web.telegram.org/k/", "https://web.whatsapp.com",
+          "https://vk.com/im?sel=1", "https://m.vk.com/mail", "https://es.pfrf.ru", "https://www.ozon.ru/ozonbank", "https://securecardpayment.ru/x",
+          "https://www.google.com/url?q=http://127.0.0.1:8791/", "https://a.ru/go?u=http%253A%252F%252F2130706433%252F"):
     ok(C(u), f"закрыт: {u}")
 for u in ("https://ya.ru/", "https://yandex.ru/search/?text=mail", "https://www.avito.ru/moskva", "https://market.yandex.ru/product/1", "https://otvet.mail.ru/x", "https://www.banki.ru/news",
-          "https://пример.рф/страница", "http://93.184.216.34/", "https://n123.yclients.com/company/1", "https://www.google.com/maps", "https://shop.ru/payload", "https://vk.com/club1"):
+          "https://пример.рф/страница", "http://93.184.216.34/", "https://n123.yclients.com/company/1", "https://www.google.com/maps", "https://shop.ru/payload", "https://vk.com/club1",
+          "https://a.ru/go?u=https%3A%2F%2Fb.ru%2F", "https://web.archive.org/web/2020/https://example.com/", "https://www.mos.ru/news/"):
     ok(C(u) == "", f"открыт: {u} ({C(u)})")
 
 # --- вкладки: чужая закрытая — без адреса и заголовка ---
@@ -549,10 +552,11 @@ def click(role, name, dom=None, kids=(), **kw):
 for name in ("Записаться", "Запи саться", "З а п и с а т ь с я", "Зaпиcaтьcя", "3аписаться", "ЗАПИ\u200bСАТЬСЯ", "Запи\u00adсаться", "Купить", "Кyпить в 1 клик", "Оплатить 500 ₽", "Заказать",
              "Оформить заказ", "Подтвердить", "Отправить", "Опубликовать", "Удалить", "Позвонить", "Написать", "Войти", "Вход", "В корзину", "Забронировать", "Подписаться", "Принять",
              "Отменить запись", "Да", "ОК", "OK", "Готово", "Buy now", "B u y", "Вuy", "Pay", "Place order", "Book a table", "Submit", "Send", "Sign in", "Log in", "Delete", "Confirm",
-             "Ｂｕｙ", "Checkout", "Add to cart", "Subscribe", "Post", "Call", "Скачать", "", "→", "\ue001", "×"):
+             "Ｂｕｙ", "Checkout", "Add to cart", "Subscribe", "Post", "Call", "Скачать", "Búy", "Bùý", "ʙᴜʏ", "𝐁𝐮𝐲", "К-у-п-и-т-ь", "Ꭰelete", "В заказ", "Беру", "Добавить", "Создать аккаунт", "Начать чат", "Contact seller",
+             "Redeem", "Proceed", "Отключить", "Участвовать", "", "→", "\ue001", "×"):
     good, x = click("button", name)
     ok(not good and "browser_commit" in x and done() == [], f"само не нажимается: {name!r} ({x})")
-for name in ("Показать ещё", "Найти", "Фильтры", "18:30", "27 декабря", "Далее", "Выбрать мастера", "Next", "Search", "Подробнее", "Применить", "Сначала дешёвые"):
+for name in ("Показать ещё", "Найти", "Фильтры", "18:30", "27 декабря", "Далее", "Выбрать мастера", "Next", "Search", "Подробнее", "Применить", "Сначала дешёвые", "Доставка", "Адреса", "Любой мастер", "Закрыть", "Café", "Выбрать время", "Развернуть"):
     good, x = click("button", name)
     ok(good and done() == [("click", {"pageId": 1, "uid": "1_1"})], f"обычная кнопка нажимается: {name} ({x})")
 ok(click("link", "Стрижка", url="https://shop.example.ru/uslugi")[0] and click("tab", "Отзывы")[0] and click("option", "По цене")[0], "ссылки, вкладки, выбор")
@@ -595,7 +599,7 @@ def typing(name, value="Иван", dom=None, role="textbox", **kw):
     x = call("browser_type", tab=T(), uid="1_1", text=value)
     return not x["isError"], says(x)
 for name, dom in (("Пароль", None), ("Password", None), ("Пapоль", None), ("Па роль", None), ("Код из СМС", None), ("Код", None), ("Code", None), ("Введите код подтверждения", None), ("Номер карты", None),
-                  ("Card number", None), ("CVV", None), ("CVC2", None), ("Срок действия", None), ("Серия и номер паспорта", None), ("Кем выдан", None), ("СНИЛС", None), ("PIN", None),
+                  ("Card number", None), ("CVV", None), ("CVC2", None), ("Срок действия", None), ("Серия и номер паспорта", None), ("Кем выдан", None), ("СНИЛС", None), ("PIN", None), ("ММ/ГГ", None), ("MM / YY", None), ("ИНН", None), ("Кодовое слово", None), ("Номер счёта", None), ("Pássword", None),
                   ("Поле", {"type": "password"}), ("Поле", {"ac": "one-time-code"}), ("Поле", {"ac": "section-a cc-number"}), ("Поле", {"hint": "text otp_code"}),
                   ("Поле", {"near": "Пароль от кабинета"}), ("Поле", {"max": 1}), ("Поле", {"type": "file"}), ("", None)):
     good, x = typing(name, dom=dom)

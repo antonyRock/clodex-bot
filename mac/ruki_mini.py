@@ -506,10 +506,12 @@ direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # к с�
 
 # --- какие адреса закрыты ---
 MAIL = ("mail.ru", "gmail.com", "googlemail.com", "outlook.com", "outlook.live.com", "outlook.office.com", "outlook.office365.com",
-        "hotmail.com", "proton.me", "protonmail.com", "icloud.com", "yadi.sk", "dropbox.com", "onedrive.live.com", "1drv.ms", "mega.nz")
+        "hotmail.com", "mail.zoho.com", "mail.zoho.eu", "proton.me", "protonmail.com", "icloud.com", "yadi.sk", "dropbox.com", "onedrive.live.com", "1drv.ms", "mega.nz")
 MAIL_OK = tuple(x + ".mail.ru" for x in ("otvet", "news", "pogoda", "auto", "health", "hi-tech", "kino", "sport", "dobro"))
-LOGIN = ("appleid.apple.com", "idmsa.apple.com", "connect.vk.com", "my.mos.ru")
-GOS = ("nalog.ru", "nalog.gov.ru", "sfr.gov.ru", "emias.info")
+CHATS = ("web.telegram.org", "whatsapp.com", "web.max.ru", "web.skype.com", "teams.microsoft.com", "teams.live.com", "app.slack.com",
+         "messenger.com", "discord.com")
+LOGIN = ("appleid.apple.com", "appleid.apple.com.cn", "idmsa.apple.com", "connect.vk.com", "my.mos.ru")
+GOS = ("nalog.ru", "nalog.gov.ru", "sfr.gov.ru", "pfr.gov.ru", "pfrf.ru", "emias.info")
 BANK = ("tinkoff.ru", "sber.ru", "sberpay.ru", "sberid.ru", "vtb.ru", "rshb.ru", "mkb.ru", "open.ru", "uralsib.ru", "akbars.ru", "ubrr.ru",
         "homecredit.ru", "rencredit.ru", "raiffeisen.ru", "halvacard.ru", "tochka.com", "finance.ozon.ru", "dolyame.ru", "yoomoney.ru",
         "yookassa.ru", "qiwi.com", "webmoney.ru", "wmtransfer.com", "robokassa.ru", "robokassa.com", "cloudpayments.ru", "payture.com",
@@ -609,11 +611,14 @@ def closed(url, dns=True):
         return "локальный или частный адрес"
     if under(host, MAIL) and not under(host, MAIL_OK):
         return "почта или диск"
+    if under(host, CHATS):
+        return "личная переписка"
     if "gosuslugi" in host or "госуслуг" in readable(host) or parts[0] == "esia" or under(host, GOS):
         return "госуслуги"
     if under(host, LOGIN):
         return "вход и учётная запись"
-    if under(host, BANK) or ("bank" in host and not under(host, ("banki.ru",))) or "банк" in readable(host):
+    if under(host, BANK) or ("bank" in host and not under(host, ("banki.ru",))) or "банк" in readable(host) \
+            or re.search(r"cardpay|securepay|acquiring", host):
         return "банк или платежи"
     for x in parts[:-2]:
         if x in LEFT:
@@ -624,8 +629,15 @@ def closed(url, dns=True):
         return "личные сервисы Яндекса"
     if re.search(r"(^|\.)google\.[a-z.]{2,6}$", host) and (GOOGLE & set(parts) or set(segs[:1]) & {"mail", "drive", "accounts"}):
         return "личные сервисы Google"
-    if any(PAY_PATH.fullmatch(x) for x in segs):
+    if re.search(r"(^|\.)(vk\.(com|ru)|ok\.ru)$", host) and set(segs[:1]) & {"im", "mail", "messages", "settings", "al_im.php"}:
+        return "личная переписка"
+    if under(host, ("mos.ru",)) and set(segs[:1]) & {"pgu", "services"}:
+        return "госуслуги"
+    if any(PAY_PATH.fullmatch(x) or re.fullmatch(r".*bank", x) for x in segs):
         return "платёжная страница"
+    for x in re.findall(r"https?://[^&\s]+", urllib.parse.unquote(urllib.parse.unquote(rest)), re.I):   # переадресация: ?url=http://127.0.0.1/
+        if closed(x, dns=False).startswith(("локальн", "не обычн")):
+            return "внутри — ссылка на локальный адрес"
     if dns:
         ips = addresses(host)
         if not ips:
@@ -664,20 +676,24 @@ RU_STOP = ("записат записыв запиш создатьзапис к
            "резервир арендоват принят приним соглас сохранит отменит отказат откликн перевест переведи пополнит снятьден кодвсмс "
            "получитькод выслат послат прислат пожалов нравит оценит голосоват проголос оставитьотзыв оставитьзаяв оставитьком заявк "
            "перезвон связат прикреп активир продлит продлеват внести поделит установит скачат разрешит начатьпробн попробоватьбесплат "
-           "предложитьцен предложитьсво сделатьставк визбран завершит продать выкуп выставит объявлениеподат податьобъ подать").split()
+           "предложитьцен предложитьсво сделатьставк визбран завершит продать выкуп выставит объявлениеподат податьобъ подать "
+           "заказ покупк платеж добавит добавьт удален убрат стират отозват отзыват закрытьсчет создать создай заблокир разблокир начатьчат "
+           "оставитьномер получитьконсультац закончит назначит участв включит отключит передат передай списат отклик запросит").split()
 EN_STOP = ("checkout purchase subscribe confirm submit publish delete remove register signin signup signout logout login placeorder buynow "
            "addtocart addtobag addtobasket booknow booka reserv payment paynow paywith donate transfer withdraw accept agree continuewith "
            "download install upload sendmessage sendcode getcode comment callnow callus verif authoriz erase discard placebid "
-           "starttrial getstarted").split()
-STOP_WORDS = {"да", "ок", "окей", "вход", "выход", "выйти", "готово", "бронь", "звонок", "ответить", "лайк",
+           "starttrial getstarted contactseller contactus startchat getoffer claim redeem upgrad renew deactivat closeaccount proceed").split()
+STOP_WORDS = {"ага", "беру", "хочу", "взять", "забрать", "занять", "жми", "жмите", "отмена", "очистить", "чат", "ставка", "перевод",
+              "публикация", "chat", "tip", "reset", "leave", "block", "report", "retweet", "repost", "clear", "да", "ок", "окей", "вход", "выход", "выйти", "готово", "бронь", "звонок", "ответить", "лайк",
               "buy", "pay", "book", "order", "send", "post", "call", "write", "message", "join", "apply", "save", "cancel", "reject", "decline",
               "ok", "okay", "yes", "share", "like", "follow", "vote", "bid", "rent", "hire", "finish", "done", "allow", "approve", "add", "sell",
               "reply", "enter"}
 SECRET_RU = ("парол пинкод смскод кодсмс кодизсмс кодиз кодподтвержд одноразов секретн проверочн номеркарт картыномер банковскаякарт картадо "
-             "срокдейств держател владелецкарт паспорт серияиномер серияномер номерисерия кемвыдан подразделен снилс удостоверени цифры").split()
+             "ммгг номерсчет счетномер номердокумент датавыдач кодовое водительск срокдейств держател владелецкарт паспорт серияиномер серияномер номерисерия кемвыдан подразделен снилс удостоверени цифры").split()
 SECRET_EN = ("passw passcode pincode onetime verificationcode securitycode smscode authcode accesscode secret cardnum ccnum cardno creditcard "
-             "debitcard cardholder nameoncard ccname ccexp cardexp expir cvv cvc cvn passport socialsecur twofactor 2fa mfa totp").split()
-SECRET_WORDS = {"otp", "pin", "пин", "csc", "ssn", "pwd", "pass", "cc", "pan", "смс", "sms"}
+             "debitcard cardholder nameoncard ccname ccexp cardexp expir cvv cvc cvn passport socialsecur mmyy securitynum verification apikey iban cardno twofactor 2fa mfa totp").split()
+SECRET_WORDS = {"otp", "pin", "пин", "csc", "ssn", "pwd", "pass", "cc", "pan", "смс", "sms", "инн", "бик", "полис", "серия", "карта", "карты",
+                "card", "holder", "token", "swift"}
 CODE_OK = {"промо", "promo", "купона", "coupon", "почтовый", "индекс", "postal", "zip", "города", "страны", "country", "товара", "артикул"}
 PERSON_RU = "фамили отчеств телефон почт адрес коммент сообщен отзыв рожд получател".split()
 PERSON_EN = "phone mobilenum mail address comment message review birth surname firstname lastname fullname username recipient".split()
@@ -694,6 +710,7 @@ CHOICE = {"tab", "option", "radio", "menuitemradio", "gridcell", "columnheader"}
 def norm(s):
     """Подпись к одному виду: полная ширина, регистр, ё, ударения и невидимые знаки не мешают."""
     s = unicodedata.normalize("NFKC", str(s or "")).casefold().replace("ё", "е")
+    s = "".join(c if c == "й" else unicodedata.normalize("NFKD", c) for c in s)
     return "".join(c for c in s if unicodedata.category(c) not in ("Cf", "Mn", "Me", "Cc", "Co") or c in "\n\t")
 
 
@@ -718,7 +735,9 @@ def has(s, ru, en, whole):
 
 def danger(s):
     """Похоже ли на необратимое. Слово делят пробелами («Запи саться») и пишут чужими буквами — смотрим слитно и в обеих азбуках."""
-    return has(s, RU_STOP, EN_STOP, STOP_WORDS) or bool(re.search(r"[a-z][а-я]|[а-я][a-z]", norm(s)))
+    s = norm(s)
+    return has(s, RU_STOP, EN_STOP, STOP_WORDS) or bool(re.search(r"[a-z][а-я]|[а-я][a-z]", s)) \
+        or any(c.isalpha() and not ("a" <= c <= "z" or "а" <= c <= "я" or c in "ßæøœđłªº") for c in s)
 
 
 def clear(s):
