@@ -990,6 +990,9 @@ def photos_check():
         pid = int(parts[0])
         if pid <= 1:
             break
+    if os.environ.get("RUKI_APP"):   # запустили «Руки mini»: разрешения у этой программы, не у python и не у нейросети
+        out.append(f"Программа для разрешений macOS: «{os.environ['RUKI_APP']}»")
+        return "\n".join(out)
     out.append(f"Программа для разрешений macOS: {os.path.realpath(sys.executable)}")
     out.append("Цепочка запуска: " + " ← ".join(chain))
     return "\n".join(out)
@@ -1152,6 +1155,21 @@ def applet_alive():
     return subprocess.run(["pgrep", "-f", APPLET], capture_output=True).returncode == 0
 
 
+RUKI_URL = os.environ.get("RUKI_URL", "http://127.0.0.1:8791/run")
+
+
+def ruki_run(t):
+    """Готовое действие «Рук mini» (С-313): без Claude, разрешения macOS — у программы «Руки mini». → (ok, текст, файлы)."""
+    try:
+        k = open(f"{HOME}/.config/ruki-mini/button.key").read().strip()
+        body = json.dumps({**t["ruki"], "confirmed": bool(t.get("confirmed")), "src": "бот"}, ensure_ascii=False).encode()
+        req = urllib.request.Request(RUKI_URL, data=body, headers={"X-Ruki-Key": k, "Content-Type": "application/json"})
+        r = json.loads(urllib.request.urlopen(req, timeout=TASK_TIMEOUT).read())
+        return bool(r.get("ok")), str(r.get("text") or "Готово."), list(r.get("files") or [])[:SEND_MAX]
+    except OSError as e:
+        return False, f"Программа «Руки mini» на Mac mini не отвечает ({e}) — ничего не сделано.", []
+
+
 def loop():
     k = key()
     if not RELAY or not k:
@@ -1177,7 +1195,7 @@ def loop():
                 ok, text = False, "Задача ждала Mac больше 30 минут — не выполнял. Повторите, если ещё нужно."
             else:
                 log("задача", t["id"], "ВЫПОЛНИТЬ" if t.get("confirmed") else "узнать", t.get("text", "")[:120])
-                ok, text, files = run_task(t.get("text", ""), confirmed=bool(t.get("confirmed")))
+                ok, text, files = ruki_run(t) if t.get("ruki") else run_task(t.get("text", ""), confirmed=bool(t.get("confirmed")))
                 bad = upload_files(hdr, t["id"], files)
                 if bad:
                     text += "\n\nНе дошли до сервера: " + "; ".join(bad)
