@@ -1,5 +1,5 @@
 """Проверка golos_news без сети, Telegram и Claude: python3 bot/test_golos_news.py"""
-import json, os, sys, tempfile, types, unittest
+import io, json, os, sys, tempfile, types, unittest
 from datetime import date, timedelta
 from unittest import mock
 
@@ -22,14 +22,23 @@ class T(unittest.TestCase):
         self.sent = []
         self.patches = [mock.patch.object(g, "send", lambda t, html_mode=True: self.sent.append(t) or {"ok": True}),
                         mock.patch.object(g, "link_ok", lambda u: True),
-                        mock.patch.object(g, "get_json", self.net), mock.patch.object(sys, "argv", ["x"])]
+                        mock.patch.object(g, "get_json", self.net),
+                        mock.patch.object(g.urllib.request, "urlopen", self.rss), mock.patch.object(sys, "argv", ["x"])]
         for p in self.patches:
             p.start()
         self.addCleanup(mock.patch.stopall)
 
         self.models = {"GigaAM-v4": {"model.safetensors": "1", "README.md": "1"}}
         self.commits = [("c1", "Fx: onnx")]
-        self.down, self.tags, self.repos = "", {}, []
+        self.down, self.tags, self.repos, self.posts = "", {}, [], []
+
+    def rss(self, req, timeout=0):
+        """Лента Хабра: self.posts — (номер, заголовок, метка, дата RSS)."""
+        if self.down and self.down in req.full_url:
+            raise OSError("нет сети")
+        rows = "".join(f"<item><title>{t}</title><guid>https://habr.com/ru/a/{n}/</guid><pubDate>{d}</pubDate>"
+                       f"<category>{c}</category></item>" for n, t, c, d in self.posts)
+        return io.BytesIO(f"<rss><channel>{rows}</channel></rss>".encode())
 
     def net(self, url):
         """Вместо Hugging Face и GitHub: self.models — файлы моделей, self.commits — правки, новые первыми."""
@@ -214,9 +223,39 @@ class T(unittest.TestCase):
         _, maybe, _, _ = g.gigaam({}, "2026-12-20")
         self.assertEqual([("/new" in m, "/old" in m) for m in maybe], [(True, False)])
 
+    DAY = "Mon, 21 Dec 2026 10:00:00 GMT"
+
+    def test_habr_voice_articles_only_and_once(self):
+        self.posts = [(1, "Как звучит GigaAM", "asr", self.DAY), (2, "PHP теперь в GigaIDE", "php", self.DAY),
+                      (3, "Старое о речи", "tts", "Mon, 07 Dec 2026 10:00:00 GMT"), (4, "Наша колонка", "синтез голоса", self.DAY)]
+        self.day(0, [])                                   # статья в двух блогах сразу — в списке один раз
+        self.assertEqual([self.sent[0].count(f"/a/{n}/") for n in (1, 2, 3, 4)], [1, 0, 0, 1])
+        self.day(1, [])
+        self.assertEqual(len(self.sent), 1)
+        self.day(6, [])
+        self.assertIn("Как звучит GigaAM", self.sent[1])
+        self.assertNotIn("ничего стоящего", self.sent[1])
+
+    def test_habr_goes_even_if_claude_failed(self):
+        self.posts = [(1, "Синтез речи", "ml", self.DAY)]
+        self.day(0, RuntimeError("claude"))
+        self.assertIn("/a/1/", self.sent[0])
+        self.day(1, [])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_habr_down_then_article_arrives(self):
+        self.posts, self.down = [(1, "Синтез речи", "ml", self.DAY)], "habr.com"
+        self.day(0, [])
+        self.assertEqual(self.sent, [])
+        self.day(1, [])
+        self.assertIn("не отвечает Хабр", self.sent[0])
+        self.down = ""
+        self.day(2, [])
+        self.assertIn("/a/1/", self.sent[1])
+
     def test_limits(self):
         long = [item(title="я" * 60, text="я" * 220, why="я" * 110, url=f"https://a.ru/{i}") for i in range(3)]
-        self.assertLess(len(g.render(long)), 4096)
+        self.assertLess(len(g.render(long, [{"u": "https://habr.com/" + "1" * 40, "t": "я" * 120}] * 5)), 4096)
 
 
 REAL_CLEAN = g.clean

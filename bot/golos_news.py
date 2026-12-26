@@ -7,12 +7,15 @@
 проверяет их, ищет остальное и отсеивает лишнее: файлов не видит, команд не запускает.
 Сбер — отдельно: скрипт сам сверяет файлы всех речевых моделей на его странице (Hugging Face) и правки в коде GigaAM.
 Новая модель, новые файлы старой или выпуск в коде — сообщение уходит всегда, даже если Claude промолчал или не ответил.
+Статьи Сбера на Хабре про голос и речь — отдельным списком ссылок, тоже всегда; остальные статьи блога пропускает.
 Находки помнит 120 дней (golos_news_state.json) — повторов нет, из них же собирается воскресный итог.
 Поиск не сработал — молчит один день, на второй подряд пишет о сбое.
 Запуск: golos_news.py — как по таймеру; print — показать, ничего не отправлять и не запоминать;
 preview — прислать черновик в Telegram, не запоминать; week — показать воскресный итог."""
 import hashlib, html, json, os, re, subprocess, sys, urllib.request
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 
 sys.path.insert(0, "/root/tg-bot")
 from ai_news import AGGREGATORS, DENY, UA, link_ok  # noqa: E402
@@ -33,6 +36,10 @@ SPEECH = {"automatic-speech-recognition", "text-to-speech", "audio-to-audio"}
 SPEECH_NAME = re.compile(r"giga(am|edge)|audio|omni|tts|voice|speech", re.I)   # тег бывает не тот — смотрим и имя
 WEIGHTS = (".safetensors", ".onnx", ".weights", ".data", ".bin", ".pt", ".ckpt", ".gguf")
 RELEASE = re.compile(r"\bGigaAM[ -]?(v\d|Multilingual)", re.I)   # так Сбер подписывает правку с новой моделью
+HABR = ["sberbank", "sberdevices"]           # блоги Сбера на Хабре
+HABR_VOICE = re.compile(r"giga-?\s?(am|edge)\b|salute\s?speech|распознавани\w* (речи|голоса)|синтез\w* (речи|голоса)|озвучк|голосов|речев|"
+                        r"обработк\w* речи|споттер|шумоподавл|шумодав|денойз|\b(asr|tts|stt|vqe|vits)\b|speech|voice", re.I)
+MAX_ARTICLES = 5
 TOPICS = {"tts": "🗣 Голос", "stt": "👂 Распознавание", "text": "✍️ Разговорный текст"}
 VERDICTS = {"try": "🟢 Пробовать", "wait": "🟡 Ждать"}
 
@@ -196,6 +203,34 @@ def gigaam(st, since):
     return must, maybe, marks, failed
 
 
+def habr(st, since):
+    """Новые статьи Сбера про голос: по заголовку и меткам. Лента не ответила — False, статьи придут завтра:
+    смотрим неделю назад, а отправленные помним."""
+    seen, out, ok = {norm(a["u"]) for a in st.get("habr", [])}, [], True
+    for blog in HABR:
+        try:
+            req = urllib.request.Request(f"https://habr.com/ru/rss/companies/{blog}/articles/?fl=ru", headers={"User-Agent": UA})
+            root = ET.fromstring(urllib.request.urlopen(req, timeout=20).read())
+        except Exception as ex:
+            print("Хабр,", blog + ":", type(ex).__name__, ex)
+            ok = False
+            continue
+        for i in root.findall("channel/item"):
+            url, title = i.findtext("guid") or "", " ".join((i.findtext("title") or "").split())
+            day = parsedate_to_datetime(i.findtext("pubDate")).date().isoformat()
+            tags = ", ".join(c.text or "" for c in i.findall("category"))
+            if day < since or not url.startswith("https://habr.com/") or norm(url) in seen or not HABR_VOICE.search(f"{title}, {tags}"):
+                continue
+            seen.add(norm(url))                # одна статья бывает в обоих блогах
+            out.append({"u": url, "t": title, "p": day})
+    return sorted(out, key=lambda a: a["p"], reverse=True)[:MAX_ARTICLES], ok
+
+
+def articles_block(articles):
+    return "📰 <b>Сбер на Хабре</b>\n" + "\n".join(
+        f'• <a href="{html.escape(a["u"], quote=True)}">{html.escape(a["t"])}</a>' for a in articles)
+
+
 def cover(items, must):
     """О каждом обновлении GigaAM в выпуске есть карточка: не написал Claude — простая от скрипта."""
     have = {norm(i["url"]) for i in items}
@@ -278,14 +313,18 @@ def card(it):
     return "\n".join(x for x in lines if x)
 
 
-def render(items):
-    return "\n\n".join(["🎙 <b>Новое о голосе</b>\n" + day_line()] + [card(i) for i in items])
+def render(items, articles=()):
+    return "\n\n".join(["🎙 <b>Новое о голосе</b>\n" + day_line()] + [card(i) for i in items] +
+                       ([articles_block(articles)] if articles else []))
 
 
 def render_week(st):
     since = (date.today() - timedelta(days=6)).isoformat()
     week = [r for r in st["items"] if r["d"] >= since]
     head = "🎙 <b>Голос: итог недели</b>\n" + day_line()
+    articles = [a for a in st.get("habr", []) if a["d"] >= since]
+    if not week and articles:
+        return head + "\n\nНовых моделей и программ за неделю нет.\n\n" + articles_block(articles)
     if not week:
         return head + "\n\nЗа неделю ничего стоящего не вышло."
     best = [r for r in week if r["verdict"] == "try"]
@@ -297,6 +336,8 @@ def render_week(st):
     if rest:
         parts.append("<b>Остальное</b>\n" + "\n".join(
             f'• <a href="{html.escape(r["url"], quote=True)}">{html.escape(r["title"])}</a>' for r in rest))
+    if articles:
+        parts.append(articles_block(articles))
     if best:
         parts.append(f"Чтобы услышать, скажи агенту на Mac:\n<code>Попробуй голосовую новинку: "
                      f"{html.escape(best[0]['title'])}</code>")
@@ -315,6 +356,12 @@ def main():
     must, maybe, marks, failed = gigaam(st, since)
     print("Сбер:", "; ".join(m["title"] for m in must) or "без обновлений",
           f"(не ответили: {', '.join(failed)})" if failed else "")
+    articles, ok = habr(st, since)
+    print("Хабр:", "; ".join(a["t"] for a in articles) or "новых статей о голосе нет")
+    if not ok:
+        failed.append("Хабр")
+        marks["fails"] = (st.get("gigaam") or {}).get("fails", 0) + 1
+    maybe += [f"  - статья Сбера (ссылка на неё уйдёт отдельно, бери только как источник): {a['u']} — {a['t']}" for a in articles]
     items, err = None, ""
     for attempt in range(2):
         try:
@@ -328,7 +375,7 @@ def main():
         items = cover(items or [], must)
         items = sorted(items, key=lambda i: not i.get("must"))[:MAX_ITEMS]
     if mode in ("print", "preview"):
-        text = "не получилось: " + err if items is None else render(items) if items else "Сегодня ничего стоящего."
+        text = "не получилось: " + err if items is None else render(items, articles) if items or articles else "Сегодня ничего стоящего."
         print(text)
         if mode == "preview" and items:
             print("отправлено:", send("🧪 <i>Черновик</i>\n\n" + text).get("ok"))
@@ -345,14 +392,17 @@ def main():
         st["gigaam"] = dict(st.get("gigaam") or {}, fails=marks["fails"])
     if items:
         st["items"] += [dict(it, d=date.today().isoformat()) for it in items]
+    today = date.today()
+    st["habr"] = [a for a in st.get("habr", []) if a["d"] >= (today - timedelta(days=REMEMBER_DAYS)).isoformat()] + [
+        dict(a, d=today.isoformat()) for a in articles]
     if marks["fails"] == 2:
-        send(f"⚠️ Речевые модели Сбера второй день не проверить: не отвечает {' и '.join(failed)}. Завтра попробую снова.", html_mode=False)
+        send(f"⚠️ Новости Сбера второй день не проверить: не отвечает {' и '.join(failed)}. Завтра попробую снова.", html_mode=False)
     if not asked and st["fails"] == 2:
         send("⚠️ Новости о голосе второй день не собираются — поиск не отвечает. Завтра попробую снова.", html_mode=False)
     if sunday:                      # воскресные находки входят в итог, отдельно не шлём
         print("итог недели отправлен:", send(render_week(st)).get("ok"))
-    elif items:
-        print("отправлено:", send(render(items)).get("ok"))
+    elif items or articles:
+        print("отправлено:", send(render(items or [], articles)).get("ok"))
     else:
         print("находок нет" if asked else "сбой: " + err)
     save_state(st)                  # после отправки: не ушло — завтра находка придёт снова
