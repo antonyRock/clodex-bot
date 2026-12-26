@@ -1321,3 +1321,20 @@ def mac_result(task_id=""):
         out.append(line)
     return "\n".join(out)
 
+
+# ---------- Отопление на даче (2026-12-26) ----------
+# Отчёт и режимы реле Sonoff — bot/dacha.py (облако eWeLink); здесь только вызов, границы температур — в самом скрипте.
+DACHA_CMD = os.environ.get("CLODEX_DACHA_CMD") or "/root/tg-bot/dacha.py"
+
+
+def dacha(*args):
+    ext_limit()
+    try:
+        p = subprocess.run(["/usr/bin/python3", DACHA_CMD, *args], capture_output=True, text=True, timeout=150)
+    except subprocess.TimeoutExpired:
+        raise GuardError("eWeLink отвечает слишком долго. Попроси отчёт по даче: он покажет, что успело измениться.")
+    calllog(op="dacha", ok=p.returncode == 0, args=" ".join(args))
+    text = p.stdout.strip()
+    if not text:
+        raise GuardError("Скрипт дачи не ответил.")
+    return text

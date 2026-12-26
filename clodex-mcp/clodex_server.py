@@ -13,7 +13,7 @@ import asyncio
 import hmac
 import os
 import sys
-from typing import Annotated
+from typing import Annotated, Literal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -31,7 +31,7 @@ EXT = {"openWorldHint": True}
 # Кухонная колонка (OpenAI вызывает MCP по постоянному ключу): только чтение, без записи, напоминаний и отправки.
 SPEAKER_TOOLS = {"clodex_start", "clodex_search", "clodex_read", "clodex_list", "clodex_tasks", "clodex_reminders"}
 # Mac-помощник — только приложениям владельца, колонке никогда (даже с CLODEX_SPEAKER_WRITE=1).
-MAC_TOOLS = {"clodex_mac_ask", "clodex_mac_do", "clodex_mac_result"}
+MAC_TOOLS = {"clodex_mac_ask", "clodex_mac_do", "clodex_mac_result", "clodex_dacha_mode"}   # и режим отопления
 
 
 def speaker_verifier():
@@ -80,7 +80,7 @@ def owner_check(tool=""):
     if claims.get("client") == "speaker" and tool not in SPEAKER_TOOLS and os.environ.get("CLODEX_SPEAKER_WRITE") != "1":
         raise ToolError("Колонке открыто только чтение базы.")
     if claims.get("client") == "speaker" and tool in MAC_TOOLS:
-        raise ToolError("Колонке Mac-помощник не доступен.")
+        raise ToolError("Колонке это не доступно: Mac-помощник и режим отопления — из бота или приложения.")
 
 
 def client_name():
@@ -267,6 +267,18 @@ def build(auth=None):
     async def clodex_mac_result(question: Q, task_id: Annotated[str, Field(description="id задачи (m12); пусто — последние задачи")] = "") -> str:
         """Состояние и ответ задачи Mac-помощника: в очереди, выполняется, ждёт кнопку, готово — с ответом Mac. Звать, когда __ИМЯ__ спрашивает «ну что там?», не в цикле."""
         return await call("clodex_mac_result", question, task_id, lambda: T.mac_result(task_id))
+
+    @mcp.tool(name="clodex_dacha_report", annotations={"readOnlyHint": True, "openWorldHint": True})
+    async def clodex_dacha_report(question: Q, all_homes: Annotated[bool, Field(description="Все дома аккаунта, а не только свой")] = False) -> str:
+        """Отчёт по даче __ИМЯ_Р__: температура по комнатам, что греет, режим, бойлер, есть ли связь с домом. Звать на «что на даче», «какая температура на даче», «греет ли». Передай как есть, ⚠️ не пропускай."""
+        return await call("clodex_dacha_report", question, "все" if all_homes else "", lambda: T.dacha("report", *(["все"] if all_homes else [])))
+
+    @mcp.tool(name="clodex_dacha_mode", annotations=EXT)
+    async def clodex_dacha_mode(question: Q, mode: Annotated[Literal["зимний", "комфорт", "прогрев"], Field(description="зимний — 5–7 °C, бойлер выключить; комфорт — 22–24, прогрев — 26–27, бойлер включить")],
+                                mama: Annotated[bool, Field(description="Дом мамы вместо своего — только если он назван прямо. Зимний там: греть лишь комнаты с водой, остальное выключить")] = False,
+                                dry_run: Annotated[bool, Field(description="Только показать, что изменится")] = False) -> str:
+        """Включить режим отопления на даче сразу на всех реле и переключить бойлер. Только когда __ИМЯ__ сам назвал режим в этом чате; «я уехал», «еду на дачу» — сначала спроси. Занимает до минуты, в ответе — что получилось на каждом реле."""
+        return await call("clodex_dacha_mode", question, mode + (" мама" if mama else ""), lambda: T.dacha("mode", mode, *(["мама"] if mama else []), *(["проба"] if dry_run else [])))
 
     @mcp.tool(name="clodex_youtube", annotations={"readOnlyHint": True, "openWorldHint": True})
     async def clodex_youtube(question: Q, url: Annotated[str, Field(description="Ссылка на видео YouTube: youtube.com/watch?v=…, youtu.be/…, /shorts/…")],
