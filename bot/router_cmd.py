@@ -11,13 +11,16 @@
   router_cmd.py uroki on|off <устройство>    — режим уроков: устройству открыты только разрешённые сайты
   router_cmd.py uroki add|del <сайт>         — разрешить / убрать сайт (с поддоменами)
   router_cmd.py uroki list | log [N]         — список сайтов и устройств; что пытались открыть в режиме
+  router_cmd.py watch on|off <устройство>    — следить, какие сайты открывает устройство: YouTube — сообщением владельцу
+  router_cmd.py watch list                   — за какими устройствами слежу
+  router_cmd.py history <устройство> [мин]   — какие сайты открывало устройство за последние N минут (по умолчанию 20)
 
 <устройство> — MAC-адрес или часть имени: «телевизор», «ноутбук», «ПК» и т. п.
 Если под имя подходит несколько устройств, ничего не меняется — в ответе список, надо уточнить.
 """
-import json, os, re, sys, urllib.error, urllib.request
+import json, os, re, sys, time, urllib.error, urllib.request
 
-ACTIONS = {"devices", "block", "unblock", "limit", "unlimit", "status", "uroki"}
+ACTIONS = {"devices", "block", "unblock", "limit", "unlimit", "status", "uroki", "watch", "history"}
 WORKDIR = os.environ.get("AGENT_WORKDIR") or "__WORKDIR__"
 DEVICES = os.path.join(WORKDIR, "02_Глубокий контекст/09_Быт_и_здоровье/05_Домашняя сеть — устройства.md")
 
@@ -41,7 +44,8 @@ def main():
         print(__doc__)
         sys.exit(2)
     req = urllib.request.Request("http://127.0.0.1:8097/enqueue",
-                                 data=json.dumps({"action": a[0], "args": a[1:], "devices": device_table()}, ensure_ascii=False).encode(),
+                                 data=json.dumps({"action": a[0], "args": a[1:], "devices": device_table(),
+                                                  "tz": time.localtime().tm_gmtoff}, ensure_ascii=False).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
         r = json.loads(urllib.request.urlopen(req, timeout=75).read())

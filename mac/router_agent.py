@@ -18,9 +18,16 @@ API роутера (http://<роутер>/rci/) и возвращает отве
                  на роутере её присылает сервер вместе с командой
   ROUTER_STATE   папка для таймеров (по умолчанию ~/Library/Application Support/router-agent)
   UROKI          программа режима уроков (router/uroki.sh), по умолчанию /opt/bin/uroki
+  TCPDUMP        программа записи запросов адресов (opkg install tcpdump), по умолчанию ищется в /opt/sbin, /opt/bin
+  WATCH_IFACE    сеть дома, где слушать запросы, по умолчанию br0
 Проверка без сервера: router_agent.py --local devices | block <устройство> 5 | unblock <устройство> …
+
+Слежка за сайтами (С-311, 2026-12-25): для устройств из списка (watch on <устройство>) агент записывает, какие адреса
+сайтов они спрашивают у роутера (DNS-запросы, пассивно через tcpdump: интернет устройства от этого не зависит —
+запись упала, сайты открываются как обычно). Журнал — на флешке, в ROUTER_STATE/dns/, не дольше 7 дней.
+Открыли YouTube — событие для бота (events), не чаще раза в 30 минут на устройство; «что открывал» — history.
 """
-import hashlib, http.cookiejar, json, os, re, socket, subprocess, sys, time, urllib.error, urllib.request
+import hashlib, http.cookiejar, json, os, re, shutil, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 
 RELAY = os.environ.get("ROUTER_RELAY", "").rstrip("/")
 WHO = os.environ.get("ROUTER_WHO", "Mac")   # кто выполняет команды: «Mac» или «Роутер» — для ответов
@@ -426,8 +433,317 @@ def act_uroki(args):
     raise ValueError("Есть: uroki on|off <устройство>, add|del <сайт>, list, log")
 
 
+# ---------- слежка за сайтами (С-311) ----------
+WATCH_FILE = os.path.join(STATE, "watch.json")   # {"devices": {метка: [MAC и имена]}, "sent": {метка|что: ts}, "alerts": [...]}
+DNS_DIR = os.path.join(STATE, "dns")              # ГГГГ-ММ-ДД.tsv (дата по UTC): ts, MAC, метка, адрес
+DNS_KEEP_DAYS = 7
+ALERT_GAP = 30 * 60                               # не чаще одного сообщения за 30 минут на устройство
+ALERT_KEEP = 20                                   # бот не забирал — копим не больше стольких
+DEDUP = 60                                        # тот же адрес с того же устройства чаще раза в минуту не пишем
+IFACE = os.environ.get("WATCH_IFACE", "br0")
+WATCH_WHAT = {"YouTube": ("youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtubei.googleapis.com",
+                          "youtube-nocookie.com", "yt.be")}
+WATCH_ICON = {"YouTube": "📺"}
+NOISE = ("apple.com", "icloud.com", "apple-cloudkit.com", "mzstatic.com", "aaplimg.com", "apple-dns.net", "icloud-content.com",
+         "clients1.google.com", "gstatic.com", "in-addr.arpa", "ip6.arpa", "local")   # фоновые службы — не то, что открывал человек
+TZ_OFF = None      # смещение часового пояса владельца от UTC, секунд, — присылает сервер с командой (для «ЧЧ:ММ»)
+QLINE = re.compile(r"^(\d+)(?:\.\d+)? ([0-9a-f]{2}(?::[0-9a-f]{2}){5}) > .*? (?:A|AAAA|HTTPS|Type65)\? (\S+?)\.? \(")
+wlock = threading.RLock()
+sniff = {"proc": None, "macs": {}, "keys": None, "err": "", "tick": 0.0, "seen": {}, "started": 0.0}
+
+
+def tcpdump_path():
+    for p in (os.environ.get("TCPDUMP", ""), "/opt/sbin/tcpdump", "/opt/bin/tcpdump"):
+        if p and os.access(p, os.X_OK):
+            return p
+    return shutil.which("tcpdump") or ""
+
+
+def local_hm(ts):
+    if TZ_OFF is not None:
+        return time.strftime("%H:%M", time.gmtime(ts + TZ_OFF))
+    return time.strftime("%H:%M", time.localtime(ts))
+
+
+def what_of(dom):
+    for what, sfx in WATCH_WHAT.items():
+        if any(dom == s or dom.endswith("." + s) for s in sfx):
+            return what
+    return ""
+
+
+def base_domain(dom):
+    """rr3---sn-abc.googlevideo.com → googlevideo.com; school.mos.ru → mos.ru; bbc.co.uk → bbc.co.uk."""
+    p = dom.split(".")
+    if len(p) >= 3 and len(p[-1]) == 2 and p[-2] in ("co", "com", "org", "net", "gov", "edu", "ac", "msk", "spb"):
+        return ".".join(p[-3:])
+    return ".".join(p[-2:])
+
+
+def parse_query(line):
+    """Строка tcpdump → (ts, MAC, адрес) или None."""
+    m = QLINE.match(line.strip())
+    if not m:
+        return None
+    dom = m.group(3).lower().rstrip(".")
+    if not dom or "." not in dom:
+        return None
+    return int(m.group(1)), m.group(2).lower(), dom
+
+
+def load_watch():
+    try:
+        w = json.load(open(WATCH_FILE))
+    except (OSError, ValueError):
+        w = {}
+    for k, v in (("devices", {}), ("sent", {}), ("alerts", [])):
+        w.setdefault(k, v)
+    return w
+
+
+def save_watch(w):
+    os.makedirs(STATE, exist_ok=True)
+    tmp = WATCH_FILE + ".tmp"
+    json.dump(w, open(tmp, "w"), ensure_ascii=False, indent=1)
+    os.replace(tmp, WATCH_FILE)
+
+
+def watched_macs(w=None, hs=None):
+    """MAC → метка для устройств из списка: по MAC или по имени в сети — частный адрес Wi-Fi сменится, имя останется."""
+    w = w or load_watch()
+    hs = hosts() if hs is None else hs
+    out = {}
+    for lbl, keys in w["devices"].items():
+        ks = {k.lower() for k in keys if k}
+        for h in hs:
+            if h["mac"] in ks or (h["name"] or "").lower() in ks or (h["hostname"] or "").lower() in ks:
+                out.setdefault(h["mac"], lbl)
+    return out
+
+
+def on_query(ts, mac, dom):
+    """Один запрос адреса от устройства из списка: в журнал и, если это YouTube, — событие для бота."""
+    lbl = sniff["macs"].get(mac)
+    if not lbl:
+        return
+    last = sniff["seen"].get((mac, dom))
+    if last and ts - last < DEDUP:
+        return
+    sniff["seen"][(mac, dom)] = ts
+    if len(sniff["seen"]) > 5000:
+        sniff["seen"] = {k: v for k, v in sniff["seen"].items() if ts - v < DEDUP}
+    os.makedirs(DNS_DIR, exist_ok=True)
+    with open(os.path.join(DNS_DIR, time.strftime("%Y-%m-%d", time.gmtime(ts)) + ".tsv"), "a", encoding="utf-8") as f:
+        f.write(f"{ts}\t{mac}\t{lbl}\t{dom}\n")
+    what = what_of(dom)
+    if not what:
+        return
+    with wlock:
+        w = load_watch()
+        key = f"{lbl}|{what}"
+        if ts - float(w["sent"].get(key) or 0) < ALERT_GAP:
+            return
+        w["sent"][key] = ts
+        w["alerts"] = (w["alerts"] + [{"ts": ts, "mac": mac, "name": lbl, "what": what, "icon": WATCH_ICON.get(what, "👀"),
+                                       "domain": dom}])[-ALERT_KEEP:]
+        save_watch(w)
+    log("слежка:", lbl, what, dom)
+
+
+def sniff_read(proc):
+    for line in proc.stdout:
+        try:
+            q = parse_query(line)
+            if q:
+                on_query(*q)
+        except Exception as e:
+            log("слежка: строка", repr(e))
+
+
+def sniff_stop():
+    p = sniff["proc"]
+    if p and p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    sniff["proc"] = None
+
+
+def prune_dns(now=None):
+    now = now or time.time()
+    keep = {time.strftime("%Y-%m-%d", time.gmtime(now - d * 86400)) for d in range(DNS_KEEP_DAYS + 1)}
+    try:
+        for f in os.listdir(DNS_DIR):
+            if f.endswith(".tsv") and f[:-4] not in keep:
+                os.remove(os.path.join(DNS_DIR, f))
+    except OSError:
+        pass
+
+
+def watch_tick(force=False):
+    """Раз в минуту: кого слушать (MAC по меткам), жива ли запись, старые журналы — удалить."""
+    if not force and time.time() - sniff["tick"] < 60:
+        return
+    sniff["tick"] = time.time()
+    w = load_watch()
+    if not w["devices"]:
+        sniff_stop()
+        sniff["macs"], sniff["keys"], sniff["err"] = {}, None, ""
+        return
+    macs = watched_macs(w)
+    sniff["macs"] = macs
+    prune_dns()
+    alive = bool(sniff["proc"]) and sniff["proc"].poll() is None
+    if alive and sniff["keys"] == sorted(macs):
+        return
+    if sniff["proc"] and not alive:
+        sniff["err"] = f"запись остановилась (tcpdump вышел с кодом {sniff['proc'].returncode}), перезапускаю"
+    sniff_stop()
+    sniff["keys"] = sorted(macs)
+    if not macs:
+        sniff["err"] = "устройств из списка сейчас нет среди известных роутеру"
+        return
+    exe = tcpdump_path()
+    if not exe:
+        sniff["err"] = "на роутере нет программы tcpdump (поставить: opkg install tcpdump)"
+        return
+    if not alive and time.time() - sniff["started"] < 60 and not force:
+        return   # только что падала — не перезапускать каждую секунду
+    filt = "udp dst port 53 and (" + " or ".join(f"ether src {m}" for m in sorted(macs)) + ")"
+    sniff["proc"] = subprocess.Popen([exe, "-l", "-n", "-tt", "-e", "-p", "-s", "512", "-i", IFACE, filt],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+    sniff["started"], sniff["err"] = time.time(), ""
+    threading.Thread(target=sniff_read, args=(sniff["proc"],), daemon=True).start()
+    log("слежка: слушаю", ", ".join(f"{l} {m}" for m, l in macs.items()))
+
+
+def watch_note():
+    if sniff["err"]:
+        return f"\n⚠️ Сейчас не записывается: {sniff['err']}."
+    return ""
+
+
+def act_watch(args):
+    """watch on|off <устройство> · watch [list]"""
+    sub = (args[0].lower() if args else "list")
+    if sub in ("on", "вкл", "add"):
+        need(args, 2, "watch on <устройство>")
+        hs = resolve(" ".join(args[1:]))
+        h = hs[0]
+        lbl = h["name"] or h["hostname"] or h["mac"]
+        with wlock:
+            w = load_watch()
+            keys = set(w["devices"].get(lbl, []))
+            for x in hs:
+                keys |= {x["mac"], (x["hostname"] or "").lower(), (x["name"] or "").lower()}
+            w["devices"][lbl] = sorted(k for k in keys if k)
+            save_watch(w)
+        watch_tick(force=True)
+        return (f"👀 Слежу, какие сайты открывает {names(hs)}: открыли YouTube — придёт сообщение (не чаще раза в 30 минут); "
+                f"«что открывал за N минут» — history. Узнаю его по MAC и по имени в сети «{h['hostname'] or lbl}». "
+                "VPN, «Частную передачу» iCloud и DNS через HTTPS в браузере роутер не видит." + watch_note())
+    if sub in ("off", "выкл", "del"):
+        need(args, 2, "watch off <устройство>")
+        q = " ".join(args[1:]).strip().lower()
+        with wlock:
+            w = load_watch()
+            hit = [l for l, ks in w["devices"].items() if q == l.lower() or q in ks]
+            if not hit:
+                macs = {x["mac"] for x in resolve(q)}
+                hit = [l for l, ks in w["devices"].items() if macs & set(ks)]
+            if not hit:
+                raise LookupError(f"«{args[1]}» нет в списке слежения.")
+            for l in hit:
+                w["devices"].pop(l)
+                w["sent"] = {k: v for k, v in w["sent"].items() if not k.startswith(l + "|")}
+            save_watch(w)
+        watch_tick(force=True)
+        return f"✅ Больше не слежу: {', '.join(hit)}. Уже записанное удалится само через {DNS_KEEP_DAYS} дней."
+    if sub == "list":
+        w = load_watch()
+        if not w["devices"]:
+            return "👀 Слежки за сайтами нет ни у одного устройства. Включить: watch on <устройство>."
+        watch_tick(force=True)
+        now = {}
+        for m, l in sniff["macs"].items():
+            now.setdefault(l, []).append(m)
+        lines = ["👀 Слежу за сайтами (YouTube — сообщением, остальное — history):"]
+        for l in w["devices"]:
+            lines.append(f"• {l} — " + (f"сейчас {', '.join(now[l])}" if l in now else "среди известных роутеру сейчас нет"))
+        return "\n".join(lines) + watch_note()
+    raise ValueError("Есть: watch on <устройство>, watch off <устройство>, watch list")
+
+
+def act_events(args):
+    """Для бота (раз в минуту): события «открыли YouTube», каждое отдаётся один раз. Ответ — JSON."""
+    watch_tick()
+    with wlock:
+        w = load_watch()
+        out, w["alerts"] = w["alerts"], []
+        if out:
+            save_watch(w)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def read_dns(since):
+    out = []
+    day, end = since - since % 86400, time.time()
+    while day <= end:
+        try:
+            for line in open(os.path.join(DNS_DIR, time.strftime("%Y-%m-%d", time.gmtime(day)) + ".tsv"), encoding="utf-8"):
+                c = line.rstrip("\n").split("\t")
+                if len(c) == 4 and c[0].isdigit() and int(c[0]) >= since:
+                    out.append((int(c[0]), c[1], c[2], c[3]))
+        except OSError:
+            pass
+        day += 86400
+    return sorted(out)
+
+
+def act_history(args):
+    """history <устройство> [минут] — какие сайты открывало устройство (по минутам)."""
+    need(args, 1, "history <устройство> [минут]")
+    mins = 20
+    if len(args) > 1 and args[-1].isdigit():
+        mins, args = int(args[-1]), args[:-1]
+    mins = max(1, min(mins, DNS_KEEP_DAYS * 24 * 60))
+    q = " ".join(args).strip()
+    w = load_watch()
+    lbls = [l for l, ks in w["devices"].items() if q.lower() == l.lower() or q.lower() in ks]
+    macs = set()
+    if not lbls:
+        hs = resolve(q)
+        macs = {h["mac"] for h in hs}
+        lbls = [l for l, ks in w["devices"].items() if macs & set(ks)]
+        if not lbls:
+            raise LookupError(f"За «{names(hs)}» не слежу — истории нет. Включить: watch on {q}.")
+    recs = [r for r in read_dns(time.time() - mins * 60) if r[2] in lbls or r[1] in macs]
+    by_min = []
+    for ts, _, _, dom in recs:
+        if any(dom == n or dom.endswith("." + n) for n in NOISE):
+            continue
+        hm, b = local_hm(ts), base_domain(dom)
+        b = (WATCH_ICON.get(what_of(dom), "") + " " + b).strip() if what_of(dom) else b
+        if by_min and by_min[-1][0] == hm:
+            if b not in by_min[-1][1]:
+                by_min[-1][1].append(b)
+        else:
+            by_min.append((hm, [b]))
+    who = ", ".join(lbls)
+    if not by_min:
+        return (f"🕘 {who}: за {mins} мин сайтов не открывал (или роутер их не видел: VPN, «Частная передача» iCloud, "
+                "DNS через HTTPS)." + watch_note())
+    more = ""
+    if len(by_min) > 60:
+        more, by_min = f"\n…показаны последние 60 минут с запросами из {len(by_min)}.", by_min[-60:]
+    lines = [f"{hm} {', '.join(ds[:12])}" + (f" и ещё {len(ds) - 12}" if len(ds) > 12 else "") for hm, ds in by_min]
+    return f"🕘 {who} — какие сайты открывал за {mins} мин (📺 — YouTube):\n" + "\n".join(lines) + more + watch_note()
+
+
 ACTIONS = {"uroki": act_uroki, "devices": act_devices, "status": act_status, "block": act_block, "unblock": act_unblock,
-           "limit": act_limit, "unlimit": act_unlimit}
+           "limit": act_limit, "unlimit": act_unlimit, "watch": act_watch, "events": act_events, "history": act_history}
 
 
 def run(action, args):
@@ -457,6 +773,10 @@ def relay_loop():
         except Exception as e:
             log("таймеры:", e)
         try:
+            watch_tick()
+        except Exception as e:
+            log("слежка:", repr(e))
+        try:
             r = urllib.request.urlopen(urllib.request.Request(RELAY + "/poll", headers=hdr), timeout=40)
             pause = 0
             if r.status == 204:
@@ -464,10 +784,13 @@ def relay_loop():
             cmd = json.loads(r.read())
             if time.time() - float(cmd.get("ts") or time.time()) > 50:
                 continue   # бот уже не ждёт — не выполнять с опозданием
-            global CMD_DEVICES
-            CMD_DEVICES = cmd.get("devices") or {}
+            global CMD_DEVICES, TZ_OFF
+            CMD_DEVICES = cmd.get("devices") or CMD_DEVICES
+            if isinstance(cmd.get("tz"), (int, float)):
+                TZ_OFF = int(cmd["tz"])
             ok, text = run(cmd.get("action"), [str(x) for x in cmd.get("args") or []])
-            log("команда", cmd.get("action"), cmd.get("args"), "→", "ok" if ok else "отказ")
+            if not (cmd.get("action") == "events" and ok and text == "[]"):   # опрос бота раз в минуту — в журнал не писать
+                log("команда", cmd.get("action"), cmd.get("args"), "→", "ok" if ok else "отказ")
             body = json.dumps({"id": cmd["id"], "ok": ok, "text": text}, ensure_ascii=False).encode()
             urllib.request.urlopen(urllib.request.Request(RELAY + "/result", data=body,
                                    headers={**hdr, "Content-Type": "application/json"}), timeout=20)
