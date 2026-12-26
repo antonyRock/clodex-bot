@@ -275,9 +275,10 @@ def build(auth=None):
 
     @mcp.tool(name="clodex_dacha_mode", annotations=EXT)
     async def clodex_dacha_mode(question: Q, mode: Annotated[Literal["зимний", "комфорт", "прогрев"], Field(description="зимний — 5–7 °C, бойлер выключить; комфорт — 22–24, прогрев — 26–27, бойлер включить")],
+                                mama: Annotated[bool, Field(description="Дом мамы вместо своего — только если он назван прямо. Зимний там: греть лишь комнаты с водой, остальное выключить")] = False,
                                 dry_run: Annotated[bool, Field(description="Только показать, что изменится")] = False) -> str:
         """Включить режим отопления на даче сразу на всех реле и переключить бойлер. Только когда __ИМЯ__ сам назвал режим в этом чате; «я уехал», «еду на дачу» — сначала спроси. Занимает до минуты, в ответе — что получилось на каждом реле."""
-        return await call("clodex_dacha_mode", question, mode, lambda: T.dacha("mode", mode, *(["проба"] if dry_run else [])))
+        return await call("clodex_dacha_mode", question, mode + (" мама" if mama else ""), lambda: T.dacha("mode", mode, *(["мама"] if mama else []), *(["проба"] if dry_run else [])))
 
     @mcp.tool(name="clodex_youtube", annotations={"readOnlyHint": True, "openWorldHint": True})
     async def clodex_youtube(question: Q, url: Annotated[str, Field(description="Ссылка на видео YouTube: youtube.com/watch?v=…, youtu.be/…, /shorts/…")],

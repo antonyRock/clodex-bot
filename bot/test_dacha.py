@@ -23,7 +23,11 @@ class Fake:
         self.homes = {"Дом": [th("a", "Кухня", "24.7"), th("b", "Спальня", "25.8"), plug("w", "Бойлер"), plug("n", "Интернет")],
                       "Второй": [{"deviceid": "m", "name": "Зал", "online": True, "extra": {"uiid": 15}, "params": {
                           "currentTemperature": "4.3", "switch": "off", "mainSwitch": "on", "deviceType": "temperature",
-                          "targets": [{"targetHigh": "6", "reaction": {"switch": "off"}}, {"targetLow": "3", "reaction": {"switch": "on"}}]}}]}
+                          "targets": [{"targetHigh": "6", "reaction": {"switch": "off"}}, {"targetLow": "3", "reaction": {"switch": "on"}}]}},
+                          {"deviceid": "k", "name": "Кабинет", "online": True, "extra": {"uiid": 15}, "params": {
+                          "currentTemperature": "19", "switch": "on", "mainSwitch": "on", "deviceType": "temperature",
+                          "targets": [{"targetHigh": "22", "reaction": {"switch": "off"}}, {"targetLow": "20", "reaction": {"switch": "on"}}]}},
+                          plug("mb", "Бойлер")]}
         self.sets, self.fail, self.expired, self.logins = [], {}, False, 0
 
     def http(self, url, data=None, headers=None):
@@ -51,7 +55,7 @@ class T(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.conf = os.path.join(self.dir.name, "e.env")
-        open(self.conf, "w").write("EWL_LOGIN=a@b.c\nEWL_PASS=p\nEWL_HOME=Дом\n")
+        open(self.conf, "w").write("EWL_LOGIN=a@b.c\nEWL_PASS=p\nEWL_HOME=Дом\nEWL_HOME2=Второй\nEWL_HOME2_WINTER=Зал=3-6\n")
         self.f = Fake()
         for p in (mock.patch.object(D, "CONF", self.conf), mock.patch.object(D, "http", self.f.http)):
             p.start()
@@ -87,7 +91,7 @@ class T(unittest.TestCase):
     def test_dry(self):
         code, text = self.run_("mode", "комфорт", "проба")
         self.assertEqual((code, self.f.sets), (0, []))
-        self.assertIn("Кухня: 5–7, «Авто» выключено → 22–24", text)
+        self.assertIn("Кухня: 22–24, «Авто» включить", text)
 
     def test_retry_and_failure(self):
         self.f.fail = {"a": 1}
@@ -106,6 +110,24 @@ class T(unittest.TestCase):
         self.assertIn("Кухня — не в сети", text)
         self.assertIn("Спальня — своя программа", text)
         self.assertEqual([i for i, _ in self.f.sets], ["w"])
+
+    def test_mama(self):
+        code, text = self.run_("mode", "зимний", "мама")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.f.sets, [("k", {"mainSwitch": "off", "deviceType": "normal", "switch": "off"})])   # Зал уже 3–6
+        self.assertIn("2 из 2", text)
+        self.f.sets.clear()
+        self.assertEqual(self.run_("mode", "комфорт", "мама")[0], 0)
+        self.assertEqual({i for i, _ in self.f.sets}, {"k", "m"})   # ни бойлера, ни своего дома
+        self.assertTrue(all(D.limits(d) == (22, 24, True) for d in self.f.homes["Второй"][:2]))
+        self.assertEqual(self.run_("mode", "зимний", "мама")[0], 0)
+        self.assertEqual(D.limits(self.f.homes["Второй"][0]), (3, 6, True))
+
+    def test_mama_renamed_room(self):
+        self.f.homes["Второй"][0]["name"] = "Другое"
+        with self.assertRaisesRegex(D.Err, "Не нашёл комнаты с водой: зал"):
+            D.main(["mode", "зимний", "мама"])
+        self.assertEqual(self.f.sets, [])
 
     def test_boiler_offline(self):
         self.f.homes["Дом"][2]["online"] = False
