@@ -880,7 +880,8 @@ class Browser:
             return
         self.drop()
         env = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": HOME, "LANG": "en_US.UTF-8",
-               "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS": "1", "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"}
+               "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS": "1", "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1",
+               "CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY": "1"}     # только наши настройки, а не файл из ~/.config
         if os.environ.get("TMPDIR"):
             env["TMPDIR"] = os.environ["TMPDIR"]
         try:

@@ -452,7 +452,7 @@ ok(open(tmp + "/zapuski").read() == "--fon\n", "порт молчал — скр
 ok("Яндекс Браузер агента: открыт" in says(call("mini_status")), "состояние: браузер открыт")
 av, env_ = json.loads(open(MIR + ".argv").readline())
 ok(av[0] == "--browser-url=http://127.0.0.1:" + os.environ["RUKI_YANDEX_PORT"] and "--experimentalStructuredContent" in av, av)
-ok(not {"ROUTER_SECRETS", "MAC_RELAY"} & set(env_), "адрес сервера и файл доступов браузерному процессу не передаются")
+ok("CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY" in env_ and not {"ROUTER_SECRETS", "MAC_RELAY"} & set(env_), "адрес сервера и файл доступов браузерному процессу не передаются")
 with socket.socket() as sk:      # порт занят, но молчит: браузер живой — перезапускать нельзя
     sk.bind(("127.0.0.1", int(os.environ["RUKI_CHROME_PORT"]))), sk.listen(5)
     fake(os.environ["RUKI_CHROME_START"], f"#!/bin/bash\necho chrome >> {tmp}/zapuski\n")
