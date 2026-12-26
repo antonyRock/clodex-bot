@@ -25,6 +25,7 @@ DAYS = 60          # глубина разговоров и отправленн
 RECHECK_AFTER = 2  # открытое письмо перепроверяем раз в 2 дня: справка на Mac повторяет его через 3
 RECHECK_AGE = 14   # старше — не перепроверяем, их уже никто не показывает
 BATCH = 8
+MODEL, EFFORT = "claude-opus-5-6", "high"          # выбрал владелец; менять только с его согласия
 READ = [os.path.join(WORKDIR, p) for p in ("01_Главный контекст", "02_Глубокий контекст", "03_Проекты")]
 DENY = ["**/06_Доступы/**", "**/*Доступы*", "**/13_Оцифрованные документы/**", "**/10_Документы/**", "**/07_Важные письма/**"]
 OPEN, ASK = "ждёт ответа", "уточнить"
@@ -217,7 +218,7 @@ def ask_agent(batch, asked=()):
     letters = "\n\n".join(f"=== id: {x['id']}\nДата: {x['date']}\nОт: {x['from']}\nТема: {x['subject']}\nСуть: {x['summary']}\n"
                           f"Ответ через почту: {'есть, см. отправленные.md' if x.get('replied') else 'не найден'}\nТекст: {x['body'][:1500]}" for x in batch)
     env = {k: v for k, v in os.environ.items() if k not in ("TG_TOKEN", "MAIL_PASS", "YA_PASS", "APPLE_PASS")}
-    cmd = [CLAUDE, "-p", "--model", "sonnet", "--output-format", "json", "--tools", "Read,Grep,Glob", "--strict-mcp-config",
+    cmd = [CLAUDE, "-p", "--model", MODEL, "--effort", EFFORT, "--output-format", "json", "--tools", "Read,Grep,Glob", "--strict-mcp-config",
            "--setting-sources", "", "--no-session-persistence", "--permission-mode", "dontAsk",
            "--allowedTools", *[f"Read(/{d}/**)" for d in READ + [CTX]],
            "--disallowedTools", *[f"Read(/{WORKDIR}/{d})" for d in DENY], "Read(//proc/**)", "Read(//root/.config/**)",
