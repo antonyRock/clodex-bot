@@ -18,6 +18,9 @@ Mac-помощник (2026-12-05, mac/mac_agent.py): задачи, которы�
 Отдельная очередь, тот же ключ. Задача идёт минуты, поэтому бот не ждёт: ответ забирает позже.
   GET  /api/mac/poll   — Mac ждёт задачу до 25 с (снаружи, по ключу)
   POST /api/mac/result — Mac возвращает {"id", "ok", "text"} (снаружи, по ключу)
+  POST /api/mac/file   — файл к идущей задаче (С-312, 2026-12-26; снаружи, по ключу): сырые байты, заголовки X-Task-Id
+                         и X-File-Name; только для задачи, которую Mac выполняет сейчас, до MAC_FILE_MAX файлов по
+                         MAC_FILE_SIZE. Кладётся в MAC_FILES/<id>/, путь уходит боту вместе с ответом (/mac/done, "files").
   POST /mac/enqueue    — {"text", "chat", "src", "confirm"} → сразу {"ok", "id"} или 503, если Mac не на связи
                          (изнутри: mac_cmd.py бота и MCP Clodex). confirm=true — обязательство (записать, купить):
                          задача ждёт кнопку «✅ Выполнять» в Telegram и только потом уходит на Mac
@@ -36,7 +39,7 @@ Mac-помощник (2026-12-05, mac/mac_agent.py): задачи, которы�
 Подтверждение кнопкой, а не словами в тексте (решение владельца 2026-12-05): слова «владелец подтвердил» может
 подделать вредное письмо, которое прочитала модель; кнопку в Telegram нажимает только человек.
 """
-import hashlib, hmac, ipaddress, itertools, json, os, secrets, select, socket, threading, time, urllib.parse
+import hashlib, hmac, ipaddress, itertools, json, os, re, secrets, select, shutil, socket, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8097
@@ -52,7 +55,11 @@ CONFIRM_TTL = 30 * 60                         # кнопка «Выполнят�
 MAC_CODE = os.environ.get("MAC_CODE", "/root/clodex-bot/mac/mac_agent.py")   # выложенная версия Mac-помощника
 mac = {"queue": [], "done": [], "running": None, "seen": 0.0,   # running: {"id", "text", "chat", "since"}
        "pending": {},                        # id → задача, ждущая кнопки (с одноразовым токеном)
-       "tasks": {}}                          # id → {"state", "text", "src", "confirm", "answer", "ok", "t"} — последние 30
+       "tasks": {},                          # id → {"state", "text", "src", "confirm", "answer", "ok", "t"} — последние 30
+       "files": {}}                          # id → пути файлов, пришедших к идущей задаче (уйдут боту с ответом)
+MAC_FILES = os.environ.get("MAC_FILES", "/root/Claude_кэш/mac-files")   # фото и листы-превью от Mac для Telegram
+MAC_FILE_SIZE, MAC_FILE_MAX, MAC_FILE_DAYS = 25 * 1024 * 1024, 10, 3   # МБ на файл, файлов на задачу, сколько хранить
+MAC_FILE_EXT = (".jpg", ".jpeg", ".png", ".heic", ".gif", ".mov", ".mp4", ".pdf")
 
 
 TUNNEL_HOSTS = ("anthropic.com", "claude.ai", "claude.com")   # и их поддомены: API, вход и обновление входа Claude Code
@@ -110,8 +117,26 @@ def mac_track(cid, **kw):
 
 def mac_finish(cid, ok, text, task="", chat=""):
     mac["done"].append({"kind": "result", "id": cid, "ok": ok, "task": task, "chat": chat, "text": text,
-                        "src": mac["tasks"].get(cid, {}).get("src", "")})
+                        "src": mac["tasks"].get(cid, {}).get("src", ""), "files": mac["files"].pop(cid, [])})
     mac_track(cid, state="готово" if ok else "не получилось", ok=ok, answer=text)
+
+
+def file_name(raw):
+    """Имя файла от Mac → безопасное: без папок и служебных знаков, с разрешённым расширением. "" — не годится."""
+    name = os.path.basename(urllib.parse.unquote(raw or "").replace("\\", "/")).strip()
+    name = re.sub(r"[^\w.() -]+", "_", name)[-120:].lstrip(".")
+    return name if name.lower().endswith(MAC_FILE_EXT) else ""
+
+
+def files_clean():
+    """Файлы от Mac старше MAC_FILE_DAYS дней — удалить: бот их уже отправил."""
+    try:
+        for d in os.listdir(MAC_FILES):
+            p = os.path.join(MAC_FILES, d)
+            if os.path.isdir(p) and time.time() - os.path.getmtime(p) > MAC_FILE_DAYS * 86400:
+                shutil.rmtree(p, ignore_errors=True)
+    except OSError:
+        pass
 
 
 def mac_online():
@@ -173,6 +198,46 @@ class H(BaseHTTPRequestHandler):
                 pump(self.connection, up)
         finally:
             tunnels.release()
+
+    def mac_file(self):
+        """Файл от Mac к задаче, которую он сейчас выполняет (С-312): фото, лист-превью. Ответ — {"ok", "text"}."""
+        if not self.keyed():
+            return self.send(403)
+        cid = str(self.headers.get("X-Task-Id", ""))
+        name = file_name(self.headers.get("X-File-Name", ""))
+        n = int(self.headers.get("Content-Length") or 0)
+        with cv:
+            running = bool(mac["running"]) and mac["running"]["id"] == cid
+            count = len(mac["files"].get(cid, []))
+        if not running:
+            return self.send(409, {"ok": False, "text": "Задача не выполняется — файл не принят."})
+        if not name:
+            return self.send(400, {"ok": False, "text": "Такой тип файла не принимаю."})
+        if n <= 0 or n > MAC_FILE_SIZE:
+            return self.send(413, {"ok": False, "text": f"Файл пустой или больше {MAC_FILE_SIZE // 2**20} МБ."})
+        if count >= MAC_FILE_MAX:
+            return self.send(429, {"ok": False, "text": f"Больше {MAC_FILE_MAX} файлов к одной задаче не принимаю."})
+        files_clean()
+        d = os.path.join(MAC_FILES, re.sub(r"\W", "_", cid)[:40] or "_")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"{count + 1:02d}_{name}")
+        left = n
+        with open(path, "wb") as f:
+            while left:
+                chunk = self.rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        if left:
+            os.remove(path)
+            return self.send(400, {"ok": False, "text": "Файл пришёл не целиком."})
+        with cv:
+            if not (mac["running"] and mac["running"]["id"] == cid):
+                os.remove(path)
+                return self.send(409, {"ok": False, "text": "Задача уже закончилась — файл не принят."})
+            mac["files"].setdefault(cid, []).append(path)
+        return self.send(200, {"ok": True})
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -261,6 +326,8 @@ class H(BaseHTTPRequestHandler):
                     mac["running"] = None
                 mac["seen"] = time.time()
             return self.send(200, {"ok": True})
+        if self.path == "/mac/file":
+            return self.mac_file()
         if self.path == "/mac/enqueue" and self.local():
             r = self.body()
             text = str(r.get("text") or "").strip()[:8000]
