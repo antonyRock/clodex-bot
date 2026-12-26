@@ -24,7 +24,8 @@ globals().update({{k: v for k, v in vars(_m).items() if not k.startswith("__")}}
 ''')
 os.environ.update(HOME=home, CLAUDE_AI=os.path.join(tmp, "Claude_AI"), ROUTER_RELAY_TOKEN=tok, ROUTER_SECRETS=sec,
                   MAC_FILES=os.path.join(tmp, "files"), RUKI_AGENT=stub, RUKI_CONF=os.path.join(tmp, "conf"),
-                  RUKI_LOG=os.path.join(tmp, "ruki.log"))
+                  RUKI_LOG=os.path.join(tmp, "ruki.log"), RUKI_JOBS=os.path.join(tmp, "jobs"),
+                  RUKI_BLENDER=os.path.join(tmp, "blender"))
 os.environ.pop("MAC_PHOTOS_DO", None)
 sys.path[:0] = [HERE, MAC]
 import router_relay as relay  # noqa: E402
@@ -151,6 +152,45 @@ ok(get("/mac/done") == [], "тихая задача: отдельного соо
 code, out, t = bot("photos_album_add", "album=Проба", f"selection={sid}")
 ok("Ничего ещё не сделано" in out and [x["kind"] for x in get("/mac/done")] == ["confirm"], out)
 ok(subprocess.run([sys.executable, cmd, "run", "photos_search", "Москва"], capture_output=True).returncode == 2, "аргумент без имени")
+p = subprocess.Popen([sys.executable, cmd, "tools"], stdout=subprocess.PIPE, text=True)
+mac_step()
+out = p.communicate(timeout=20)[0]
+ok(all(t in out for t in r.TOOLS), "список инструментов для бота")
+# --- состояние, программы, долгие задачи ---
+ok("Нагрузка" in call("mini_status")["content"][0]["text"], "состояние")
+ok(call("app_open", name="НетТакой")["isError"] and call("app_open", name="../bin/sh")["isError"], "только установленные программы")
+open(os.environ["RUKI_BLENDER"], "w").write('#!/bin/bash\necho "аргументы: $*"\nfor a in "$@"; do case "$a" in */kadr_*) touch "${a%####}0001.png";; esac; done\nsleep "${SLOW:-0}"\n')
+os.chmod(os.environ["RUKI_BLENDER"], 0o755)
+os.makedirs(os.path.join(home, "Claude_кэш/x"), exist_ok=True)
+blend = os.path.join(home, "Claude_кэш/x/сцена.blend")
+open(blend, "w").close()
+for bad in ("/etc/hosts", os.path.join(home, "Claude_кэш/../y.blend"), blend + "1"):
+    ok(call("blender_render", file=bad)["isError"], f"не рендерить {bad}")
+ok("Ничего ещё не сделано" in call("blender_render", file=blend)["content"][0]["text"] and not r.procs, "рендер — после кнопки")
+ok("сцена.blend, кадры 1–1" in get("/mac/done")[0]["text"], "текст кнопки рендера")
+def job(slow):
+    os.environ["SLOW"] = str(slow)
+    x = post(U + "/run", {"tool": "blender_render", "args": {"file": blend, "from": "1", "to": "3"}, "confirmed": True}, **{"X-Ruki-Key": BK})[1]
+    return x["text"].split("Задача ")[1].split(",")[0]
+j1 = job(30)
+x = call("job_status", id=j1)["content"][0]["text"]
+ok("идёт" in x and "файлов" in x and "из 3" in x, x)
+ok(not post(U + "/run", {"tool": "blender_render", "args": {"file": blend}, "confirmed": True}, **{"X-Ruki-Key": BK})[1]["ok"], "вторая сразу — отказ")
+ok("Остановил" in call("job_stop", id=j1)["content"][0]["text"], "остановка")
+def done_msg():
+    for _ in range(50):
+        d = get("/mac/done")
+        if d: return d[0]
+        time.sleep(0.1)
+d = done_msg()
+ok(not d["ok"] and "остановлена" in d["text"], d)
+time.sleep(1.1)
+j2 = job(0)
+d = done_msg()
+ok(d["ok"] and "готово" in d["text"] and j2 in d["text"], d)
+ok("-Y" in call("job_status", id=j2)["content"][0]["text"], "скрипты внутри .blend выключены")
+ok(call("job_files", id=j2)["content"][0]["text"].count(".png") == 1 and call("job_files", id="../../etc")["isError"], "файлы задачи")
+ok(post(R + "/mac/notify", {"text": "x"})[0] == 403, "сообщение без ключа")
 # не дождались — ответ придёт сообщением
 i = post(R + "/mac/enqueue", {"text": "x", "quiet": True, "ruki": {"tool": "photos_check", "args": {}}})[1]["id"]
 ok(get(f"/mac/wait?id={i}&sec=1") == {"wait": True}, "ожидание кончилось")

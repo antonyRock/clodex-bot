@@ -11,10 +11,12 @@
 Правки (альбом, избранное, ключевые слова, удаление) без кнопки не выполняются ни для какой нейросети: служба сама
 просит сервер показать кнопку в Telegram (/api/mac/ask), текст на ней пишет код, а не нейросеть.
 Ключи — ~/.config/ruki-mini/ (создаются сами, 600). Журнал — ~/Library/Logs/ruki-mini.log, строка JSON на вызов.
+Кроме «Фото»: состояние mini, открытие программ и долгие задачи (рендер Blender). Долгая задача идёт в фоне; нейросеть
+смотрит за ней через job_status (ход, последние строки журнала) и может остановить; о конце владельцу приходит сообщение.
 Что умеет «Фото», проверяет раздел --photos в mac_agent.py: здесь только список инструментов и доступ к ним.
 """
-import base64, hmac, importlib.util, json, os, re, secrets, subprocess, sys, tempfile, threading, time
-import urllib.error, urllib.request
+import base64, glob, hmac, importlib.util, json, os, re, secrets, signal, subprocess, sys, tempfile, threading, time
+import urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME = os.path.expanduser("~")
@@ -23,7 +25,10 @@ CONF = os.environ.get("RUKI_CONF", f"{HOME}/.config/ruki-mini")
 AGENT = os.environ.get("RUKI_AGENT", f"{HOME}/bin/mac_agent.py")
 LOG = os.environ.get("RUKI_LOG", f"{HOME}/Library/Logs/ruki-mini.log")
 MAX_BODY, TOOL_TIMEOUT, MAX_TEXT = 256 * 1024, 14 * 60, 60000
-VERSION = "0.1"
+VERSION = "0.2"
+JOBS = os.environ.get("RUKI_JOBS", f"{HOME}/Claude_кэш/ruki-mini-задачи")   # папка на задачу: job.json, log.txt, результат
+JOB_MAX, JOB_HOURS = 1, 6      # долгих задач сразу; дольше — остановить
+BLENDER = os.environ.get("RUKI_BLENDER", "/Applications/Blender.app/Contents/MacOS/Blender")
 one = threading.Lock()          # «Фото» — по одному действию за раз
 
 S, B, I = {"type": "string"}, {"type": "boolean"}, {"type": "integer"}
@@ -37,8 +42,9 @@ FIND = {"from": {**S, "description": "с даты ГГГГ-ММ-ДД"}, "to": {*
         "only-photos": B, "only-movies": B}
 
 
-def tool(op, text, props, need=(), write=False, first=""):
-    return {"op": op, "text": text, "props": props, "need": list(need), "write": write, "first": first}
+def tool(op, text, props, need=(), write=False, first="", fn=""):
+    """fn — имя функции в этом файле; без неё — действие «Фото» (op) в mac_agent.py."""
+    return {"op": op, "text": text, "props": props, "need": list(need), "write": write, "first": first, "fn": fn}
 
 
 TOOLS = {
@@ -48,7 +54,8 @@ TOOLS = {
     "photos_lists": tool("", "Списки «Фото»: альбомы, люди, ключевые слова или метки Apple.",
                          {"what": {**S, "enum": ["albums", "persons", "keywords", "labels"]}}, ["what"]),
     "photos_sheet": tool("sheet", "Лист-превью с номерами под кадрами и номер подборки. Нужен перед удалением.",
-                         {**FIND, "uuids": UUIDS, **SEL, "show": {**B, "description": "вернуть первый лист картинкой"}}),
+                         {**FIND, "uuids": UUIDS, **SEL, "limit": {**I, "description": "сколько самых ранних взять, до 500"},
+                          "show": {**B, "description": "вернуть первый лист картинкой"}}),
     "photos_export": tool("export", "Копии снимков в JPEG, до 20. Из бота — приходят владельцу в Telegram.",
                           {"uuids": UUIDS, **SEL, "show": {**B, "description": "вернуть первый снимок картинкой"}}),
     "photos_album_add": tool("album-add", "Создать альбом или добавить снимки в альбом. Нужна кнопка владельца.",
@@ -59,6 +66,18 @@ TOOLS = {
                             {"uuids": UUIDS, **SEL, "off": {**B, "description": "снять отметку"}}, (), True),
     "photos_delete": tool("delete", "Удалить кадры подборки в «Недавно удалённые» (30 дней, на всех устройствах). "
                           "Сначала photos_sheet. Нужна кнопка владельца.", SEL, ["selection"], True),
+    "mini_status": tool("", "Состояние Mac mini: версия macOS, время работы, нагрузка, память, диски, синхронизация, долгие задачи.",
+                        {}, fn="mini_status"),
+    "app_open": tool("", "Открыть программу на экране Mac mini. Без name — список установленных.",
+                     {"name": {**S, "description": "название, как в папке «Программы»"}}, fn="app_open"),
+    "blender_render": tool("", "Рендер готового файла .blend в фоне. Нужна кнопка владельца. Ход — job_status.",
+                           {"file": {**S, "description": "путь к .blend в Claude_AI или ~/Claude_кэш"},
+                            "from": {**I, "description": "первый кадр"}, "to": {**I, "description": "последний кадр"}},
+                           ["file"], True, fn="blender_render"),
+    "job_status": tool("", "Как идёт долгая задача: состояние, ход, последние строки журнала. Без id — все последние.",
+                       {"id": S, "lines": {**I, "description": "строк журнала, по умолчанию 8"}}, fn="job_status"),
+    "job_files": tool("", "Готовые файлы долгой задачи, первые 10. Из бота — приходят владельцу в Telegram.", {"id": S}, ["id"], fn="job_files"),
+    "job_stop": tool("", "Остановить долгую задачу «Рук mini».", {"id": S}, ["id"], fn="job_stop"),
 }
 
 
@@ -161,6 +180,9 @@ def agent():
 def describe(name, args):
     """Что увидит владелец на кнопке. Пишет код по проверенным аргументам: нейросеть этот текст не меняет."""
     A = agent()
+    if name == "blender_render":
+        p, f, t = blend_file(args)
+        return f"Рендер Blender: {os.path.basename(p)}, кадры {f}–{t}\nФайл: {p}\nИдёт в фоне, до {JOB_HOURS} ч."
     try:
         a = A.photos_parser().parse_args(argv(name, args))
         if TOOLS[name]["first"]:
@@ -189,6 +211,220 @@ def describe(name, args):
     if name == "photos_delete":
         lines.append("Пропадут и с iPhone. Вернуть можно 30 дней.")
     return "\n".join(lines)
+
+
+def sh(*cmd, timeout=15):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def mini_status(a):
+    out = [f"Mac mini · macOS {sh('/usr/bin/sw_vers', '-productVersion')} · {sh('/usr/sbin/sysctl', '-n', 'machdep.cpu.brand_string')}"]
+    boot = re.search(r"sec = (\d+)", sh("/usr/sbin/sysctl", "-n", "kern.boottime"))
+    if boot:
+        h = int(time.time() - int(boot.group(1))) // 3600
+        out.append(f"Работает без перезагрузки: {h // 24} д {h % 24} ч")
+    out.append(f"Нагрузка: {os.getloadavg()[0]:.1f} на {os.cpu_count()} ядер")
+    free = re.search(r"(\d+)%", sh("/usr/bin/memory_pressure", "-Q").splitlines()[-1:][0] if sh("/usr/bin/memory_pressure", "-Q") else "")
+    if free:
+        out.append(f"Память: свободно {free.group(1)}%")
+    for title, path in [("Диск", "/")] + [("Диск «%s»" % os.path.basename(v), v) for v in sorted(glob.glob("/Volumes/*")) if os.path.ismount(v)]:
+        try:
+            s = os.statvfs(path)
+        except OSError:
+            continue
+        if path != "/" and s.f_blocks * s.f_frsize < 20e9:
+            continue
+        out.append(f"{title}: свободно {s.f_bavail * s.f_frsize / 1e9:.0f} из {s.f_blocks * s.f_frsize / 1e9:.0f} ГБ")
+    out.append("Синхронизация: " + syncthing())
+    run_ = [j for j in jobs() if j["state"] == "идёт"]
+    out.append("Долгие задачи: " + ("; ".join(f"{j['id']} {j['title']}" for j in run_) or "нет"))
+    return "\n".join(out), []
+
+
+def syncthing():
+    try:
+        conf = open(next(p for p in (f"{HOME}/Library/Application Support/Syncthing/config.xml", f"{HOME}/.local/state/syncthing/config.xml")
+                         if os.path.exists(p)), encoding="utf-8").read()
+        k = re.search(r"<apikey>([^<]+)</apikey>", conf).group(1)
+        get = lambda p: json.loads(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8384/rest/" + p, headers={"X-API-Key": k}), timeout=8).read())
+        out = []
+        for f in get("config/folders"):
+            s = get("db/status?folder=" + urllib.parse.quote(f["id"]))
+            out.append(f"{f['id']} — " + ("✅" if s.get("state") == "idle" and not s.get("needFiles") and not s.get("errors")
+                                         else f"⚠️ {s.get('state')}, осталось файлов {s.get('needFiles')}, ошибок {s.get('errors')}"))
+        return ", ".join(out)
+    except Exception as e:
+        return f"не узнать ({type(e).__name__})"
+
+
+APP_DIRS = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", f"{HOME}/Applications"]
+
+
+def app_open(a):
+    apps = {}
+    for d in APP_DIRS:
+        for p in glob.glob(d + "/*.app"):
+            apps.setdefault(os.path.basename(p)[:-4], p)
+    if not a.get("name"):
+        return "Программы: " + ", ".join(sorted(apps)), []
+    want = a["name"].lower()
+    hit = [n for n in apps if n.lower() == want] or [n for n in apps if want in n.lower()]
+    if len(hit) != 1:
+        raise Refuse(f"программы «{a['name']}» нет" if not hit else "подходит несколько: " + ", ".join(hit))
+    p = subprocess.run(["/usr/bin/open", apps[hit[0]]], capture_output=True, text=True, timeout=30)
+    if p.returncode:
+        raise Refuse(p.stderr.strip()[:200])
+    return f"Открыл «{hit[0]}» на экране Mac mini.", []
+
+
+# ---------- долгие задачи ----------
+jobs_lock, procs, stopped = threading.Lock(), {}, set()
+
+
+def job_path(jid, *rest):
+    if not re.fullmatch(r"\d{8}-\d{6}", jid or ""):
+        raise Refuse("номер задачи — вида 20261226-153012")
+    return os.path.join(JOBS, jid, *rest)
+
+
+def job_save(j):
+    p = job_path(j["id"], "job.json")
+    with open(p + ".new", "w", encoding="utf-8") as f:
+        json.dump(j, f, ensure_ascii=False)
+    os.replace(p + ".new", p)
+
+
+def jobs():
+    out = []
+    for p in sorted(glob.glob(os.path.join(JOBS, "*", "job.json")))[-10:]:
+        try:
+            j = json.load(open(p, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if j["state"] == "идёт" and j["id"] not in procs:   # программу перезапускали — процесса больше нет
+            j["state"] = "прервана перезапуском"
+        out.append(j)
+    return out
+
+
+def job_start(title, cmd, total=0):
+    """Запустить в фоне с низким приоритетом. {out} в команде — папка результата."""
+    with jobs_lock:
+        if len(procs) >= JOB_MAX:
+            raise Refuse("уже идёт долгая задача — дождитесь или остановите её: " + ", ".join(procs))
+        jid = time.strftime("%Y%m%d-%H%M%S")
+        os.makedirs(job_path(jid, "out"))
+        j = {"id": jid, "title": title, "state": "идёт", "t": time.time(), "total": total}
+        with open(job_path(jid, "log.txt"), "w") as f:
+            p = subprocess.Popen(["/usr/bin/nice", "-n", "10", *[c.replace("{out}", job_path(jid, "out")) for c in cmd]], stdout=f,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        procs[jid] = p
+        job_save(j)
+    threading.Thread(target=job_wait, args=(j, p), daemon=True).start()
+    return j
+
+
+def job_kill(p):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(p.pid, sig)
+            p.wait(10)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            return
+
+
+def job_wait(j, p):
+    try:
+        code = p.wait(JOB_HOURS * 3600)
+        state = "готово" if code == 0 else "остановлена" if j["id"] in stopped else f"не вышло (код {code})"
+    except subprocess.TimeoutExpired:
+        job_kill(p)
+        state = f"остановлена: дольше {JOB_HOURS} ч"
+    with jobs_lock:
+        procs.pop(j["id"], None)
+        if j["state"] == "идёт":
+            j["state"] = state
+        j["end"] = time.time()
+        job_save(j)
+    n = len(os.listdir(job_path(j["id"], "out")))
+    mins = max(1, round((j["end"] - j["t"]) / 60))
+    log(job=j["id"], state=j["state"], min=mins)
+    tell(f"{j['title']}: {j['state']}. {mins} мин, файлов: {n}. Задача {j['id']}.", j["state"] == "готово")
+
+
+def tell(text, ok):
+    """Сообщение владельцу о конце долгой задачи — через сервер. Не дошло — останется в журнале и job_status."""
+    A = agent()
+    try:
+        req = urllib.request.Request(A.RELAY + "/notify", data=json.dumps({"text": text, "ok": ok}, ensure_ascii=False).encode(), headers={
+            "X-Router-Key": A.key(), "Content-Type": "application/json", "User-Agent": "ruki-mini/1"})
+        urllib.request.urlopen(req, timeout=20)
+    except Exception as e:
+        log(tell=text, err=repr(e)[:200])
+
+
+def blend_file(a):
+    p = os.path.realpath(os.path.expanduser(a["file"]))
+    roots = [os.path.realpath(r) for r in (agent().WORK, f"{HOME}/Claude_кэш")]
+    if not any(p.startswith(r + os.sep) for r in roots) or not p.endswith(".blend"):
+        raise Refuse("нужен файл .blend в Claude_AI или ~/Claude_кэш")
+    if not os.path.isfile(p):
+        raise Refuse(f"файла нет: {p}")
+    f, t = a.get("from", 1), a.get("to", a.get("from", 1))
+    if not 0 <= f <= t <= f + 5000:
+        raise Refuse("кадры: from не больше to, до 5000 за раз")
+    return p, f, t
+
+
+def blender_render(a):
+    p, f, t = blend_file(a)
+    # -Y — скрипты внутри файла не запускать: чужой .blend не выполнит на mini свой код
+    j = job_start(f"Рендер {os.path.basename(p)}, кадры {f}–{t}", [BLENDER, "-b", "-Y", p, "-o", "{out}/kadr_####", "-F", "PNG", "-x", "1",
+                                                                  "-s", str(f), "-e", str(t), "-a"], t - f + 1)
+    return f"Запустил: {j['title']}. Задача {j['id']}, идёт в фоне. Ход — job_status, о конце придёт сообщение.", []
+
+
+def job_status(a):
+    js = [j for j in jobs() if not a.get("id") or j["id"] == a["id"]]
+    if not js:
+        return ("Долгих задач ещё не было." if not a.get("id") else f"Задачи {a['id']} нет."), []
+    out = []
+    for j in (js[-1:] if a.get("id") else js[-5:]):
+        n = len(os.listdir(job_path(j["id"], "out")))
+        out.append(f"{j['id']} · {j['title']} · {j['state']} · {round(((j.get('end') or time.time()) - j['t']) / 60, 1)} мин · файлов {n}"
+                   + (f" из {j['total']}" if j.get("total") else ""))
+    last = js[-1]
+    if a.get("id") or last["state"] == "идёт":
+        with open(job_path(last["id"], "log.txt"), "rb") as f:
+            f.seek(max(0, os.path.getsize(f.name) - 20000))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+        out += ["Журнал:"] + tail[-max(1, min(int(a.get("lines") or 8), 100)):]
+    return "\n".join(out), []
+
+
+def job_files(a):
+    d = job_path(a["id"], "out")
+    if not os.path.isdir(d):
+        raise Refuse(f"задачи {a['id']} нет")
+    fs = sorted(os.path.join(d, f) for f in os.listdir(d) if not f.startswith("."))
+    return f"Файлов: {len(fs)}, папка на mini: {d}", [f for f in fs if os.path.getsize(f) <= 25 * 2**20][:10]
+
+
+def job_stop(a):
+    p = procs.get(a["id"])
+    if not p:
+        raise Refuse("такая задача сейчас не идёт")
+    for j in jobs():
+        if j["id"] == a["id"]:
+            stopped.add(j["id"])
+            job_kill(p)
+            return f"Остановил: {j['title']}.", []
 
 
 def ask_button(name, args, src):
@@ -222,6 +458,9 @@ def run(name, args, confirmed=False, src=""):
         args = clean(name, args)
         if TOOLS[name]["write"] and not confirmed:
             text, ok = ask_button(name, args, src), True
+        elif TOOLS[name]["fn"]:
+            text, files = globals()[TOOLS[name]["fn"]](args)
+            ok = True
         else:
             env = {k: v for k, v in os.environ.items() if k != "MAC_PHOTOS_DO"}
             env["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -332,6 +571,10 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/run":
             if not same(self.headers.get("X-Ruki-Key"), key("button.key")):
                 return self.send(401)
+            if msg.get("tool") == "tools":      # список для бота: новое действие видно без правки бота
+                return self.send(200, {"ok": True, "files": [], "text": "\n".join(
+                    f"{n} {' '.join(('' if k in t['need'] else '[') + k + '=' + ('' if k in t['need'] else ']') for k in t['props'])} — {t['text']}"
+                    for n, t in TOOLS.items())})
             ok, text, files = run(str(msg.get("tool")), msg.get("args") or {}, msg.get("confirmed") is True,
                                   str(msg.get("src") or "бот")[:40])
             return self.send(200, {"ok": ok, "text": text, "files": files})

@@ -16,15 +16,7 @@ import json, os, sys, urllib.error, urllib.request
 URL = "http://127.0.0.1:8097"
 
 
-TOOLS = """Инструменты «Рук mini» (Фото). Фильтры: from= to= (ГГГГ-ММ-ДД) year= person= (владелец — Я) album= keyword= label= name= title=
-place= и признаки favorite=1 screenshot=1 burst=1 selfie=1 portrait=1 only-photos=1 only-movies=1
-  photos_search <фильтры> [limit=50]                     — найти: uuid, дата, люди, метки
-  photos_lists what=albums|persons|keywords|labels       — списки
-  photos_sheet <фильтры> | uuids=a,b                     — лист-превью с номерами и номер подборки
-  photos_export uuids=a,b | selection=<номер> [only=2,5] — копии JPEG, до 20
-  photos_check                                           — есть ли доступ к «Фото»
-  с кнопкой владельца: photos_album_add album=… | photos_keyword_add keyword=… | photos_favorite [off=1] — и uuids= или selection= [only=];
-                       photos_delete selection=<номер> [only=2,5]"""
+TOOLS = "Вид: mac_cmd.py run <инструмент> имя=значение …; признаки — имя=1, списки — через запятую. Список инструментов: mac_cmd.py tools"
 
 
 def call(path, data=None, timeout=15):
@@ -52,8 +44,9 @@ def main():
             line += f"; в очереди ещё {r['queued']}"
         print(line)
         return
-    if a[:1] == ["tools"]:
-        return print(TOOLS)
+    if a == ["tools"]:
+        a = ["run", "tools"]
+        print(TOOLS)
     if a[:1] == ["run"] and len(a) > 1:
         bad = [x for x in a[2:] if "=" not in x]
         if bad:

@@ -26,6 +26,7 @@ Mac-помощник (2026-12-05, mac/mac_agent.py): задачи, которы�
                          задача ждёт кнопку «✅ Выполнять» в Telegram и только потом уходит на Mac
   POST /api/mac/ask    — просьба «Рук mini» о кнопке (С-313, 2026-12-26; снаружи, по ключу): {"text", "src", "ruki"}.
                          Сама ничего не запускает: задача уходит на Mac только после кнопки владельца.
+  POST /api/mac/notify — «Руки mini» закончили долгую задачу: {"text", "ok"} → сообщение владельцу (снаружи, по ключу)
   «ruki» в /mac/enqueue и /api/mac/ask — {"tool", "args"}: готовое действие «Рук mini» (mac/ruki_mini.py), без Claude на Mac.
   quiet=true в /mac/enqueue — ответ заберёт mac_cmd.py через /mac/wait, отдельным сообщением он не придёт.
   GET  /mac/wait?id=&sec= — дождаться ответа тихой задачи; не успела — ответ придёт сообщением (изнутри)
@@ -386,6 +387,16 @@ class H(BaseHTTPRequestHandler):
                 mac_pending({"id": cid, "text": text, "ts": time.time(), "chat": "", "confirmed": False, "ruki": act},
                             "Руки mini, " + str(r.get("src") or "MCP")[:30])
             return self.send(200, {"ok": True, "id": cid, "confirm": True})
+        if self.path == "/mac/notify":
+            if not self.keyed():
+                return self.send(403)
+            r = self.body()
+            text = str(r.get("text") or "").strip()[:2000]
+            if not text:
+                return self.send(400, {"ok": False, "text": "Пусто."})
+            with cv:
+                mac["done"].append({"kind": "result", "id": "", "ok": bool(r.get("ok")), "task": "", "chat": "", "text": text, "src": "", "files": []})
+            return self.send(200, {"ok": True})
         if self.path == "/mac/enqueue" and self.local():
             r = self.body()
             text = str(r.get("text") or "").strip()[:8000]

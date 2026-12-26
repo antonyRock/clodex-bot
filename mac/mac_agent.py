@@ -551,7 +551,7 @@ def photos_parser():
         ap.add_argument("--" + o, action="store_true")
     ap.add_argument("--off", action="store_true")         # favorite --off — снять избранное
     ap.add_argument("--db", choices=("media", "photos"), default="media")
-    ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--limit", type=int, default=0)   # 0 — по умолчанию: search 50, sheet — до PHOTOS_MAX
     return ap
 
 
@@ -1004,7 +1004,7 @@ def photos_main(argv):
         a = photos_parser().parse_args(argv)
         if a.op in PHOTOS_WRITE and os.environ.get("MAC_PHOTOS_DO") != "1":
             raise PhotosError("правки «Фото» — только в задаче после кнопки «✅ Выполнять»; сейчас режим «узнать»")
-        limit = max(1, min(a.limit, PHOTOS_MAX))
+        limit = max(1, min(a.limit or 50, PHOTOS_MAX))
         if a.op == "check":
             return print(photos_check()) or 0
         if a.op in ("albums", "persons", "keywords", "labels"):
@@ -1035,6 +1035,8 @@ def photos_main(argv):
                 items = query(query_args(a, a.rest))
             if not items:
                 raise PhotosError("ничего не нашлось — лист не из чего собрать")
+            if a.limit > 0:
+                items = items[:a.limit]
             more = len(items) - PHOTOS_MAX
             items = items[:PHOTOS_MAX]
             sid = stamp()
