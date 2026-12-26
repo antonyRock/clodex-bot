@@ -788,7 +788,7 @@ class ToolErr(Exception):
 PROBE = r"""(el) => {
   const t = (s, n = 200) => String(s == null ? "" : s).slice(0, n);
   const at = (e, n) => t(e.getAttribute ? e.getAttribute(n) : "");
-  const up = (e) => e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
+  const up = (e) => e.assignedSlot || e.parentElement || (e.getRootNode && e.getRootNode().host) || null;
   const chain = [];
   for (let e = el; e && chain.length < 40; e = up(e)) chain.push(e);
   const say = (e) => {
@@ -801,7 +801,7 @@ PROBE = r"""(el) => {
   const near = chain.slice(1, 4).map((e) => t(e.textContent, 121)).filter((x) => x.length <= 120).join(" ");
   const link = chain.find((e) => e.matches("a[href],area[href]"));
   const target = chain.map((e) => (e.tagName === "LABEL" && e.control) || e).find((e) => e.tagName === "INPUT" && e.type === "file");
-  const form = el.form || el.closest("form");
+  const form = chain.map((e) => e.form || (e.tagName === "FORM" ? e : null)).find(Boolean);
   const typed = (e) => /^(INPUT|TEXTAREA)$/.test(e.tagName) && !/^(hidden|submit|button|image|reset|checkbox|radio|file|range|color)$/.test(e.type);
   el.scrollIntoView({block: "center", inline: "center", behavior: "instant"});
   const r = [...el.getClientRects()].find((b) => b.width >= 1 && b.height >= 1);
@@ -819,6 +819,7 @@ PROBE = r"""(el) => {
     press: press.map((e) => ({tag: e.tagName, type: t(e.type), role: at(e, "role"), text: say(e)})),
     href: link ? String(link.href) : "", download: !!(link && link.hasAttribute("download")),
     form: form ? [...form.elements].filter((e) => e !== el && (typed(e) || e.type === "file")).slice(0, 60).map(hint) : [],
+    send: form ? [...form.querySelectorAll('button,input[type=submit],input[type=image],[role=button]')].filter((e) => e.type !== "reset").slice(0, 30).map(say) : [],
     filled: [...el.ownerDocument.querySelectorAll("input,textarea")].filter((e) => typed(e) && e.value).slice(0, 60).map(hint),
   };
 }"""
@@ -838,6 +839,7 @@ class Browser:
         self.sign, self.title, self.port, self.start = sign, title, port, start
         self.lock, self.p, self.q, self.tag, self.n, self.end = threading.Lock(), None, None, "", 0, 0
         self.mine, self.filled, self.hosts, self.notes, self.asked = set(), {}, {}, [], False
+        self.search = {}        # вкладка → (адрес, uid) поля, опознанного как поиск: Авито убирает его подпись, когда в поле есть текст
 
     # --- процесс ---
     def answers(self):
@@ -915,7 +917,7 @@ class Browser:
                 pass
         now = time.time()
         self.hosts = {h: t for h, t in {**self.hosts, **{h: now for h in self.filled.values()}}.items() if now - t < 2 * 3600}
-        self.p, self.tag, self.mine, self.filled = None, "", set(), {}
+        self.p, self.tag, self.mine, self.filled, self.search = None, "", set(), {}, {}
 
     def write(self, msg):
         try:
@@ -1226,17 +1228,22 @@ def click_stop(n, d, filled):
     return ""
 
 
+def quiet_form(d):
+    """Форма вокруг поля — не заявка и не заказ: в ней нет личных полей и кнопок с необратимым."""
+    return not any(person(x) or secret(x) for x in d.get("form") or []) and not any(danger(x) for x in d.get("send") or [])
+
+
 def is_search(n, d):
-    """Поле поиска: так подписано, и рядом в форме нет личных полей."""
+    """Поле поиска: так подписано, и форма вокруг — не заявка."""
     s = " ".join((n["name"], n["desc"], d.get("hint") or ""))
     hit = n["role"] == "searchbox" or d.get("type") == "search" or has(s, ("поиск", "искат", "найти", "найди"), ("search",), SEARCH_WORDS)
-    return hit and not person(s) and not secret(s) and not any(person(x) or secret(x) for x in d.get("form") or [])
+    return hit and not person(s) and not secret(s) and quiet_form(d)
 
 
 def is_filter(n, d, value):
-    """Число в фильтре: цена от и до, год, площадь."""
+    """Число в фильтре: цена от и до, год, площадь. Время и дата в заявке выглядят так же — поэтому смотрим и на форму."""
     s = " ".join((n["name"], n["desc"], d.get("hint") or ""))
-    return bool(re.fullmatch(r"[0-9 ]{1,11}", value)) and bool(words(s) & FILTER_WORDS) and not person(s) and not secret(s)
+    return bool(re.fullmatch(r"[0-9 ]{1,11}", value)) and bool(words(s) & FILTER_WORDS) and not person(s) and not secret(s) and quiet_form(d)
 
 
 def field_stop(n, d, value):
@@ -1283,7 +1290,12 @@ def browser_open(a):
         if paused():
             raise Refuse("стоит пауза — ничего не открыл")
         try:
-            sc = b.call("new_page", url=url, timeout=40000)
+            try:
+                sc = b.call("new_page", url=url, timeout=40000)
+            except ToolErr as e:        # у Яндекс Браузера без окон первая вкладка не создаётся; до адреса дело ещё не дошло
+                if "Failed to create a page" not in str(e):
+                    raise
+                sc = b.call("new_page", url=url, timeout=max(1000, int(1000 * min(40, b.left() - 5))))
         except ToolErr as e:
             for pid in [p for p in b.pages() if p not in was][:1]:
                 b.call("close_page", pageId=pid)
@@ -1345,19 +1357,25 @@ def browser_type(a):
         if n["raw"].get("disabled") or n["raw"].get("readonly") or not (n["role"] in FIELDS or d.get("edit")):
             raise Refuse("это не поле для ввода")
         field_stop(n, d, v)
-        if v not in n["options"] and not is_search(n, d) and not is_filter(n, d, v):
+        b.search.pop(pid, None)
+        if is_search(n, d):
+            b.search[pid] = (p["url"], n["uid"])
+        elif v not in n["options"] and not is_filter(n, d, v):
             b.filled[pid] = site(p["url"])      # до ввода: ответ может не прийти, а текст уже в поле
         b.do(pid, "fill", uid=n["uid"], value=v)
         return b.said(f"Ввёл {len(v)} зн. в поле {quote(label(n, d))}."
                       + (" Теперь любая кнопка на этой странице — только через browser_commit." if pid in b.filled else ""), b.where(pid)), []
 
 
-def enter_stop(n, d, filled):
+def enter_stop(n, d, filled, search=False):
+    """search — в это же поле только что вводили как в поиск; форма вокруг и тогда должна быть не заявкой."""
     if n["role"] not in FIELDS and not d.get("edit"):
         return click_stop(n, d, filled)
     if filled:
         return "На странице введены данные: Enter может их отправить."
-    return "" if is_search(n, d) or is_filter(n, d, n["value"]) else f"Курсор в поле {quote(label(n, d))}: Enter может отправить форму."
+    s = " ".join((n["name"], n["desc"], d.get("hint") or ""))
+    search = search and quiet_form(d) and not person(s) and not secret(s)
+    return "" if is_search(n, d) or search or is_filter(n, d, n["value"]) else f"Курсор в поле {quote(label(n, d))}: Enter может отправить форму."
 
 
 def browser_key(a):
@@ -1368,7 +1386,7 @@ def browser_key(a):
             if not n:
                 raise Refuse("не вижу, на чём курсор, — не нажимаю. Нажмите нужный элемент: browser_click")
             d = b.probe(pid, n)
-            why = enter_stop(n, d, b.is_filled(pid, p["url"], tree, d))
+            why = enter_stop(n, d, b.is_filled(pid, p["url"], tree, d), b.search.get(pid) == (p["url"], n["uid"]))
             if why:
                 raise Refuse(b.said(why, COMMIT.format(a["tab"], n["uid"], " action=enter" if n["role"] in FIELDS else "")))
         b.do(pid, "press_key", key=a["key"])
@@ -1465,7 +1483,7 @@ def commit_look(b, pid, a, calm):
     if act == "enter":
         if tree.focused() is not n:
             raise Refuse("курсор не в этом поле. Ничего не нажал")
-        why = enter_stop(n, d, filled)
+        why = enter_stop(n, d, filled, b.search.get(pid) == (p["url"], n["uid"]))
         if n["role"] in FIELDS or d.get("edit"):
             field_stop(n, d, "")
     else:
@@ -1668,7 +1686,14 @@ def blender_render(a):
 # --- код для Blender: только в песочнице ---
 # Службы macOS, без которых не считается графика и не читаются шрифты. Экран, программы, связка ключей, буфер обмена сюда не входят
 MACH = ("com.apple.MTLCompilerService", "com.apple.cvmsServ", "com.apple.gpumemd.source", "com.apple.fonts", "com.apple.logd",
-        "com.apple.system.logger", "com.apple.system.notification_center", "com.apple.system.opendirectoryd.libinfo")
+        "com.apple.system.logger", "com.apple.system.notification_center", "com.apple.system.opendirectoryd.libinfo",
+        "com.apple.bsd.dirhelper")      # где папка кэша; без неё и без gpu_cache() Metal роняет Blender (проверено на mini 27.12.2026)
+
+
+def gpu_cache():
+    """Папка Blender в кэше macOS: туда Metal складывает собранные программы видеоядра. Нет ответа — "" (рендер на GPU не выйдет)."""
+    c = sh("/usr/bin/getconf", "DARWIN_USER_CACHE_DIR")
+    return os.path.join(os.path.realpath(c), "org.blenderfoundation.blender") if c.startswith("/") and "\n" not in c else ""
 
 
 def sb(path):
@@ -1682,8 +1707,8 @@ def profile(job, blend=""):
     app = os.path.realpath(BLENDER).split("/Contents/")[0]
     if any("\n" in x for x in (job, blend, app)):
         raise Refuse("перевод строки в пути — не запускаю")
-    ups = {"/"}
-    for p in (job, blend, app):
+    ups, cache = {"/"}, gpu_cache()
+    for p in (job, blend, app, cache):
         while p and p != "/":
             p = os.path.dirname(p)
             ups.add(p)
@@ -1699,6 +1724,7 @@ def profile(job, blend=""):
         f"(allow file-read* {sub(['/private/var/db/timezone', app, job])})",
         *([f"(allow file-read* {lit(blends)})"] if blends else []),
         "(deny file-write*)",
+        *([f"(allow file-read* file-write* {sub([cache])})"] if cache else []),
         f"(allow file-write* {sub(own)} {lit(['/dev/null', '/dev/tty', '/dev/dtracehelper'])})",
         f"(deny file-write* {lit(own)})",      # сами папки не переименовать и не подменить ссылкой
         "(deny process-fork)", "(deny process-exec*)", f"(allow process-exec* {sub([app])})",
@@ -1800,7 +1826,9 @@ def app_build_ask(a):
 
 
 # Строка постоянная, значения приходят отдельными аргументами: $1 — исходная папка, $2 — копия, $3 — команда, $4 — версия, $5 — out
+# Временная папка — системная: с русскими буквами в пути к ней (Claude_кэш) компилятор Swift молча не отвечает (проверено 27.12.2026)
 BUILD = """set -euo pipefail
+T=$(/usr/bin/mktemp -d); trap '/bin/rm -rf "$T"' EXIT; export TMPDIR="$T/"
 /usr/bin/rsync -a --exclude '/dist' --exclude '/.build/*' "$1/" "$2/"
 cd "$2"; "$3" "$4"
 [ -d dist ] || { echo "сборка кончилась, а папки dist нет"; exit 1; }
@@ -1815,8 +1843,8 @@ def app_build(a):
     r = APPS[a["name"]]
     # HOME внутри задачи: ключи подписи и настройки владельца сборке не видны — подпись получается временная
     j = job_start(f"Сборка {a['name']} {a['version']}", ["/bin/bash", "-c", BUILD, "sborka", r["dir"], "{job}/src", r["cmd"], a["version"], "{out}"],
-                  env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "{job}/home", "TMPDIR": "{job}/tmp", "LANG": "en_US.UTF-8"},
-                  prep=lambda d: [os.mkdir(os.path.join(d, x), 0o700) for x in ("tmp", "home", "src")])
+                  env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "{job}/home", "LANG": "en_US.UTF-8"},
+                  prep=lambda d: [os.mkdir(os.path.join(d, x), 0o700) for x in ("home", "src")])
     return f"Запустил: {j['title']}. Задача {j['id']}, идёт в фоне. Ход — job_status, о конце придёт сообщение.", []
 
 

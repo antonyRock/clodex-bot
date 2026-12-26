@@ -277,6 +277,14 @@ ok(f'(allow file-read* (literal "{os.path.realpath(blend)}"))' in P, "из до�
 ok(not any(x in "".join(P) for x in ("windowserver", "SecurityServer", "pasteboard", "launchservices", "tccd")), "экран, ключи, буфер и программы закрыты")
 ok(r.sb('а"б\\в') == '"а\\"б\\\\в"', "кавычка в имени папки не ломает профиль")
 ok(all(l.count("(") == l.count(")") for l in P), "скобки сходятся")
+_sh, cache = r.sh, "/private/var/folders/zz/kesh/C/"
+r.sh = lambda *c, **k: cache if "getconf" in c[0] else _sh(*c, **k)
+x = r.profile("/Users/x/zadacha")
+ok('(allow file-read* file-write* (subpath "/private/var/folders/zz/kesh/C/org.blenderfoundation.blender"))' in x and '(subpath "/private/var/folders/zz/kesh/C")' not in x
+   and x.index("(deny file-write*)") < x.index("org.blenderfoundation"), "из кэша macOS открыта только папка Blender")
+cache = ""
+ok("org.blenderfoundation" not in r.profile("/Users/x/zadacha"), "папку кэша не узнали — лишнего не открываем")
+r.sh = _sh
 ok(call("blender_script", code="x" * (100 * 1024 + 1))["isError"] and call("blender_script", code="  ")["isError"], "больше 100 КБ и пустое — отказ")
 ok("СЕКРЕТНАЯ-СТРОКА" not in open(os.environ["RUKI_LOG"], encoding="utf-8").read(), "код в журнал не попадает")
 # --- сборка программ ---
@@ -338,6 +346,9 @@ def answer(name, a):
             w["pages"][0].update(q.pop(0)); save(w)
         return {"pages": [{k: p[k] for k in ("id", "url", "title")} for p in w["pages"]]}, 0
     if name == "new_page":
+        if w.get("no_window"):
+            w["no_window"] -= 1; save(w)
+            return {"message": "Failed to create a page for context (id = undefined)"}, 1
         s = w["sites"].get(a["url"])
         if not s: return {"message": "net::ERR_NAME_NOT_RESOLVED"}, 1
         w["next"] += 1
@@ -515,6 +526,13 @@ ok(f"Открыл вкладку {T(2)}" in x and "«Сайт»" in x and Y.mine
 for u in ("http://2130706433/", "https://mail.ru/", "https://shop.ru/logout", "https://shop.ru/?action=delete&id=5", "https://shop.ru/order/confirm"):
     ok(call("browser_open", url=u)["isError"], f"не открываю {u}")
 ok([n for n, _ in done()] == ["new_page"], "закрытые адреса до браузера не дошли")
+W_ = json.load(open(MIR, encoding="utf-8"))
+for times, good in ((1, True), (2, False)):     # Яндекс Браузер без окон: первая вкладка не создаётся
+    open(MIR, "w", encoding="utf-8").write(json.dumps({**W_, "no_window": times, "sites": {"https://okno.example.ru/": {"title": "Окно", "tree": N("9_0", "RootWebArea")}}}))
+    open(MIR + ".log", "w").close()
+    x = call("browser_open", url="https://okno.example.ru/")
+    ok(x["isError"] is not good and len(done()) == 2, f"вкладка без окна: сбоев {times} — попыток две, не больше ({x}, {done()})")
+open(MIR, "w", encoding="utf-8").write(json.dumps(W_))
 # сайт перенаправил на закрытый адрес: вкладка закрыта, адрес и содержимое нейросети не видны
 for final in ("http://192.168.1.1/secret-router", "https://passport.yandex.ru/secret-router", "chrome-error://chromewebdata/"):
     world(); sites(**{"https://redirect.example.ru/": {**SITE, "url": final, "title": "Роутер"}})
@@ -642,6 +660,20 @@ def enter(key, *kids, dom=None):
     return not call("browser_key", tab=T(), key=key)["isError"] and len(done()) == 1
 ok(enter("Enter", N("1_1", "searchbox", "Поиск", focused=True, value="x")), "Enter в поиске")
 ok(enter("Enter", N("1_1", "textbox", "Найти на Авито", focused=True)), "Enter в поле «найти»")
+def enter_after(first, then, second=None):
+    """Ввели в поле с подсказкой first, потом у поля стала подпись then: пройдёт ли Enter."""
+    world(N("1_1", "textbox", "", focused=True), dom={"1_1": {"hint": first}}, on={"fill": {"dom": {"1_1": {"hint": then, **(second or {})}}}})
+    t = T()
+    call("browser_type", tab=t, uid="1_1", text="gopro")
+    return not call("browser_key", tab=t, key="Enter")["isError"]
+ok(enter_after("Поиск по объявлениям", "gopro"), "поиск, у которого пропала подпись (Авито)")
+ok(not enter_after("Ваш вопрос", "gopro"), "обычное поле без подписи — не поиск")
+ok(not enter_after("Поиск", "gopro", {"send": ["Записаться"]}) and not enter_after("Поиск", "gopro", {"form": ["tel phone"]}), "поиск превратился в заявку — отказ")
+HOURS = N("1_1", "spinbutton", "Часы", focused=True, value="0")
+ok(enter("Enter", HOURS, dom={"1_1": {"send": ["Показать", "Сбросить фильтры"]}}), "Enter в числовом фильтре")
+ok(not enter("Enter", HOURS, dom={"1_1": {"form": ["tel custtel Telephone:"]}}) and done() == [], "часы в форме с телефоном — это заявка, а не фильтр (найдено вживую)")
+ok(not enter("Enter", HOURS, dom={"1_1": {"send": ["Submit order"]}}) and done() == [], "часы в форме с кнопкой заказа — не фильтр")
+ok(not enter("Enter", N("1_1", "searchbox", "Поиск", focused=True), dom={"1_1": {"send": ["Записаться"]}}) and done() == [], "«поиск» в форме с кнопкой записи")
 for k in ("Enter", "Space"):
     ok(not enter(k, N("1_1", "textbox", "Комментарий", focused=True)) and done() == [], f"{k} в форме — только browser_commit")
     ok(not enter(k, N("1_1", "button", "Купить", focused=True)) and done() == [], f"{k} на кнопке «Купить» — та же проверка")
