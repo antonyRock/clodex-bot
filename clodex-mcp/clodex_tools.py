@@ -977,7 +977,8 @@ def task_add(title, sphere, due="без срока", project="—", who="__ИМ�
 # Страница шлёт номер дела, действие и то, что она видела (срок, суть, статус). Не совпало с базой — правку не пишем
 # (дело уже поменяли бот или Mac): страница просит обновиться. Пульты пересобираются один раз после серии нажатий.
 class Conflict(GuardError):
-    """Дело в базе уже не то, что видела страница."""
+    """Дело в базе уже не то, что видела страница. task — каким оно стало (нет — дело закрыто или не найдено)."""
+    task = None
 
 
 RID_RE = re.compile(r"^[ЛРС]-\d{3,}$")
@@ -1048,7 +1049,9 @@ def _check_expect(cur, expect):
         if k == "title":
             have, want = one_line(have), one_line(want)
         if have != want:
-            raise Conflict("Дело уже поменяли в другом месте (бот или Mac) — правку не записал, чтобы не затереть. Обновите страницу.")
+            e = Conflict("Дело уже поменяли в другом месте (бот или Mac) — правку не записал, чтобы не затереть. Обновите страницу.")
+            e.task = {x: cur[x] for x in ("title", "due", "status")}
+            raise e
 
 
 def _move_to_project(lines, b, project, projects):
@@ -1146,6 +1149,23 @@ def task_web(op, rid, fields=None, expect=None):
         _save_many([(real, text, "\n".join(lines))], run=noop)
     rebuild_later()
     return {"ok": True, "rid": rid, "op": op, "task": new}
+
+
+def task_web_add(fields):
+    """Новое дело владельца из панели Clodex (2026-12-28). fields: title, sphere, due, project, force («1» — даже если есть похожее).
+    Исполнитель — всегда владелец: из панели дела другим людям не ставят. Возвращает номер, чтобы панель узнала дело в файле."""
+    noop = lambda: (True, [])   # noqa: E731
+    with _task_lock:
+        project = (fields.get("project") or "").strip() or "—"
+        sphere = (fields.get("sphere") or "").strip().lower()
+        projects = _projects() if project != "—" else {}
+        if project in projects:                              # как в task_add: сфера дела = сфера проекта
+            sphere = PROJECT_SPHERE.get(projects[project][1], sphere)
+        rid = _next_id(ID_LETTER[sphere]) if sphere in ID_LETTER else ""
+        task_add(fields.get("title", ""), sphere, due=_norm_due(fields.get("due")), project=project,
+                 source="панель Clodex", force=fields.get("force") == "1", run=noop)
+    rebuild_later()
+    return {"ok": True, "rid": rid, "op": "add"}
 
 
 WEB_BATCH_MAX = 200

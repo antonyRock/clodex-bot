@@ -306,8 +306,8 @@ def add_web_routes(mcp):
     from starlette.requests import Request
     from starlette.responses import JSONResponse
 
-    def deny(msg, code):
-        return JSONResponse({"ok": False, "error": msg}, status_code=code, headers={"Cache-Control": "no-store"})
+    def deny(msg, code, **extra):
+        return JSONResponse({"ok": False, "error": msg, **extra}, status_code=code, headers={"Cache-Control": "no-store"})
 
     @mcp.custom_route("/api/tasks", methods=["GET", "POST"], include_in_schema=False)
     async def api_tasks(request: Request):
@@ -323,7 +323,7 @@ def add_web_routes(mcp):
             fields, expect = it.get("fields") or {}, it.get("expect") or {}
             if not isinstance(fields, dict) or not isinstance(expect, dict):
                 raise ValueError
-            return op, rid, {k: str(v) for k, v in fields.items() if k in ("title", "due", "status", "project", "note", "kind")}, \
+            return op, rid, {k: str(v) for k, v in fields.items() if k in ("title", "due", "status", "project", "note", "kind", "sphere", "force")}, \
                 {k: str(v) for k, v in expect.items() if k in ("title", "due", "status")}
         try:
             body = await request.json()
@@ -354,10 +354,11 @@ def add_web_routes(mcp):
             return JSONResponse(res, headers={"Cache-Control": "no-store"})
         detail = f"{op} {rid[:12]} {','.join(sorted(fields))}"
         try:
-            res = await asyncio.to_thread(T.task_web, op, rid, fields, expect)
+            res = await (asyncio.to_thread(T.task_web_add, fields) if op == "add" else
+                         asyncio.to_thread(T.task_web, op, rid, fields, expect))
         except T.Conflict as e:
             T.calllog(tool="pult_task", client="pult", detail=detail, ok=False)
-            return deny(str(e), 409)
+            return deny(str(e), 409, **({"task": e.task} if e.task else {}))
         except T.GuardError as e:
             T.calllog(tool="pult_task", client="pult", detail=detail, ok=False)
             return deny(str(e), 400)
