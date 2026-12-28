@@ -99,6 +99,17 @@ def check():
     else:
         ok.append("Конфликтов синхронизации нет")
 
+    # порядок в базе: лишнее в корне, программы, крупные файлы, резкий рост (poryadok.py); кнопки приходят после утренней сводки
+    try:
+        import poryadok
+        extra = poryadok.due()
+        if extra:
+            bad.append(f"Порядок в базе: находок — {len(extra)}, первая: {poryadok.describe(extra[0])[0]}"[:300])
+        else:
+            ok.append("Порядок в базе: нового лишнего нет")
+    except Exception as e:
+        bad.append(f"Порядок в базе: не удалось проверить ({e!r})"[:200])
+
     try:
         cfg = open("/root/.local/state/syncthing/config.xml").read()
         key = re.search(r"<apikey>([^<]+)", cfg).group(1)

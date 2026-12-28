@@ -435,6 +435,11 @@ if __name__ == "__main__":
             print("осмотры:", checkups.notify(TOKEN, CHAT))
         except Exception as e:
             print("checkups:", repr(e))
+        try:  # порядок в базе: лишнее, программы, крупные файлы, резкий рост — одним сообщением с кнопками (poryadok.py)
+            import poryadok
+            print("порядок:", poryadok.notify(TOKEN, CHAT))
+        except Exception as e:
+            print("poryadok:", repr(e))
         try:  # ССБ: в понедельник — кнопка «Запустить аудит правил»; сам аудит тратит лимит, поэтому только по кнопке (ssb_audit.py)
             import ssb_audit
             print("ССБ:", ssb_audit.notify(TOKEN, CHAT))

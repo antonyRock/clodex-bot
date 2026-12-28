@@ -1773,6 +1773,8 @@ def handle_callback(cb):
         reminder_button(chat, cb.get("message") or {}, data.split(":")[1:])
     elif data.startswith("pf:") and chat:
         checkup_button(chat, cb.get("message") or {}, data.split(":")[1:])
+    elif data.startswith("pk:") and chat:
+        poryadok_button(chat, cb.get("message") or {}, data.split(":")[1:])
     elif data.startswith("fp:") and chat:
         parts = data.split(":")
         fpv_button(chat, cb.get("message") or {}, parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
@@ -1950,6 +1952,32 @@ def checkup_button(chat, msg, parts):
     except Exception as e:
         log("checkup edit error", e)
         send(chat, note)
+
+
+def poryadok_button(chat, msg, parts):
+    """Кнопки проверки порядка в базе (poryadok.py): pk:<rm|back|ok|ag>:<ключ>. Итог дописывается под сообщением,
+    кнопки разобранной находки убираются; после «Убрать» на их месте — «Вернуть»."""
+    if len(parts) < 2:
+        return
+    try:
+        import poryadok
+        note, prompt, undo = poryadok.press(parts[0], parts[1])
+    except Exception as e:
+        log("poryadok button error", repr(e))
+        return send(chat, "⚠️ Кнопка не сработала. Скажите агенту словами — он проверит, что с файлом.")
+    chatlog("я", f"кнопка порядка: {note}")
+    kb = [row for row in ((msg.get("reply_markup") or {}).get("inline_keyboard") or [])
+          if not any((b.get("callback_data") or "").endswith(":" + parts[1]) for b in row)]
+    if undo:
+        kb.append([{"text": "↩️ Вернуть: " + note.split("«", 1)[-1].split("»")[0][-30:], "callback_data": f"pk:back:{parts[1]}"}])
+    try:
+        api("editMessageText", {"chat_id": chat, "message_id": msg["message_id"], "text": f"{msg.get('text', '')}\n\n{note}"[:4000],
+                                "reply_markup": json.dumps({"inline_keyboard": kb}, ensure_ascii=False)}, timeout=10)
+    except Exception as e:
+        log("poryadok edit error", e)
+        send(chat, note)
+    if prompt:
+        jobs.put((chat, prompt))
 
 
 REMINDER_WORDS = {"напоминания", "мои напоминания", "список напоминаний", "какие напоминания"}
