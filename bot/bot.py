@@ -13,6 +13,7 @@ import deferred  # отложенные задачи: список и запус
 import selfdeploy  # выкладка кода отложенной задачи кнопкой владельца (selfdeploy.py рядом)
 import topics  # темы в личном чате: у каждой темы своя сессия агента (topics.py рядом)
 import batch
+import mailsend  # письма: черновик, вложения, сборка (mailsend.py рядом)
 import tgsend  # сообщения людям с аккаунта владельца: карточка и кнопка (tgsend.py рядом)
 import mail_check  # проверяющий почты: ответы на вопросы кнопками (mail_check.py рядом)
 import routerwatch  # «📺 … открыл YouTube» с кнопкой «🚫 Закрыть интернет» (routerwatch.py рядом)
@@ -166,8 +167,10 @@ SYSTEM = (
     "и не ставь задачу на Mac: единственный способ отправить письмо — блок ниже. Если пользователь просит написать, "
     "отправить или ответить на письмо — выведи блок ровно такого вида; бот покажет черновик и отправит его "
     "через Gmail после «да» пользователя. Если адрес неясен (нет @, голос исказил) — сначала уточни адрес:\n"
-    "EMAIL_DRAFT\nTo: адрес@пример.ру\nSubject: тема\nIn-Reply-To: <Message-ID исходного письма, если это ответ>\n---\n"
+    "EMAIL_DRAFT\nTo: адрес@пример.ру\nSubject: тема\nIn-Reply-To: <Message-ID исходного письма, если это ответ>\n"
+    + mailsend.SYSTEM_NOTE + "---\n"
     "текст письма\nEND_EMAIL\n"
+    "Скриншоты, фото и документы к письму прикладывай строками File: — бот покажет их в черновике и отправит вместе с письмом. "
     "Пиши письмо от имени __ИМЯ_ФАМИЛИЯ_РОДИТЕЛЬНЫЙ__, на языке получателя. После отправки отметь в файле важных писем статус «отвечено». "
     "Чтобы отправить пользователю файл, добавь в конец ответа отдельную строку: SEND_FILE: /абсолютный/путь (по одной строке на файл, до 50 МБ)."
 )
@@ -748,13 +751,7 @@ def deliver(chat, text, engine):
     text = re.sub(r"MOVE_FILE\s*\n.*?\nEND_MOVE\n?", "", text, flags=re.S).strip()
     if moves:
         text += "\n\n" + "\n".join(moves)
-    draft = None
-    m = re.search(r"EMAIL_DRAFT\s*\n(.*?)\n---\n(.*?)\nEND_EMAIL", text, flags=re.S)
-    if m:
-        hdr = dict(re.findall(r"^(To|Subject|In-Reply-To):\s*(.*?)\s*$", m.group(1), flags=re.M))
-        draft = {"to": hdr.get("To", ""), "subject": hdr.get("Subject", ""),
-                 "reply_to": hdr.get("In-Reply-To", ""), "body": m.group(2).strip()}
-        text = (text[:m.start()] + text[m.end():]).strip()
+    text, draft, draft_err = mailsend.extract(text)
     rem_new = re.findall(r"^REMIND[ \t]*\n(.*?)\nEND_REMIND[ \t]*$", text, flags=re.S | re.M)
     rem_del = re.findall(r"^REMIND_CANCEL[ \t]*\n(.*?)\nEND_REMIND_CANCEL[ \t]*$", text, flags=re.S | re.M)
     text = re.sub(r"^REMIND_CANCEL[ \t]*\n.*?\nEND_REMIND_CANCEL[ \t]*$\n?", "", text, flags=re.S | re.M)
@@ -781,11 +778,14 @@ def deliver(chat, text, engine):
     if draft:
         if not re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+", draft["to"]):
             send(chat, f"Черновик не годится: непонятный адрес получателя «{draft['to']}».")
+        elif draft_err:
+            send(chat, f"Черновик не годится: {draft_err}. Письмо не готово — попросите агента поправить вложения.")
+            chatlog("бот", f"черновик письма для {draft['to']} отклонён: {draft_err}")
         else:
             st = load_state(); st[f"draft_{topics.key(chat)}"] = draft; save_state(st)
-            send(chat, f"📧 Черновик письма\nКому: {draft['to']}\nТема: {draft['subject']}\n\n{draft['body']}\n\n"
-                       "Отправить? Ответьте «да». «нет» — отменить. Или напишите, что исправить.")
-            chatlog("агент", f"черновик письма для {draft['to']}: {draft['subject']}")
+            send(chat, mailsend.card(draft))
+            chatlog("агент", f"черновик письма для {draft['to']}: {draft['subject']}"
+                             + (f", вложений: {len(draft['files'])}" if draft["files"] else ""))
     for path in paths:
         if os.path.isfile(path):
             send_file(chat, path)
@@ -1027,17 +1027,12 @@ def reminder_loop():
 def send_email(chat, d):
     """Отправка только по явному «да» пользователя в Telegram."""
     import smtplib
-    from email.message import EmailMessage
-    from email.utils import formataddr, make_msgid
-    msg = EmailMessage()
-    msg["From"] = formataddr(("__ИМЯ_ФАМИЛИЯ__", os.environ["MAIL_USER"]))
-    msg["To"] = d["to"]
-    msg["Subject"] = d["subject"]
-    msg["Message-ID"] = make_msgid(domain="gmail.com")
-    if d.get("reply_to"):
-        msg["In-Reply-To"] = d["reply_to"]
-        msg["References"] = d["reply_to"]
-    msg.set_content(d["body"])
+    try:
+        msg = mailsend.build(d, "__ИМЯ_ФАМИЛИЯ__", os.environ["MAIL_USER"])
+    except ValueError as e:
+        st = load_state(); st.pop(f"draft_{topics.key(chat)}", None); save_state(st)
+        chatlog("бот", f"письмо для {d['to']} не отправлено: {e}")
+        return send(chat, f"Не отправил: {e}. Попросите агента показать черновик заново.")
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as s:
             s.login(os.environ["MAIL_USER"], os.environ["MAIL_PASS"])
@@ -1064,8 +1059,9 @@ def send_email(chat, d):
                           "(Сервер пока не может отправлять почту сам: хостер закрыл почтовые порты.)")
     st = load_state(); st.pop(f"draft_{topics.key(chat)}", None); save_state(st)
     log("email sent to", d["to"])
-    chatlog("бот", f"отправил письмо для {d['to']}: «{d['subject']}»")
-    send(chat, f"✅ Отправлено: {d['to']}. Копия — в «Отправленных» Gmail.")
+    chatlog("бот", f"отправил письмо для {d['to']}: «{d['subject']}»" + "".join(f", файл {f['name']}" for f in d.get("files") or []))
+    files = d.get("files") or []
+    send(chat, f"✅ Отправлено: {d['to']}" + (f", вложений: {len(files)}" if files else "") + ". Копия — в «Отправленных» Gmail.")
     jobs.put((chat, f"[служебное] Письмо для {d['to']} с темой «{d['subject']}» отправлено. "
                     "Если это был ответ на письмо из файла важных писем — отметь там статус «отвечено». Ответь одним коротким предложением."))
 
