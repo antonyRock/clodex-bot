@@ -618,6 +618,8 @@ class TestPultWeb(Base):
         for bad in ({"title": "ой", "sphere": "личные"}, {"title": "Купить лампу"}, {"title": "Купить стол", "sphere": "личные", "due": "завтра"}):
             with self.assertRaises(GuardError, msg=str(bad)):
                 T.task_web_add(bad)
+        with self.assertRaises(GuardError):              # одинаковых уже два — третье без force всё равно не пишем
+            T.task_web_add({"title": "Купить лампу на кухню", "sphere": "личные"})
         self.assertEqual(len(self.calls), 2)
 
     def test_close_and_cancel(self):

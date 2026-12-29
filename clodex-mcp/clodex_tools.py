@@ -846,6 +846,19 @@ def _find_task(query, min_score=0.6):
     raise GuardError("Подходит несколько дел — спросите, какое имелось в виду, и повторите с номером:\n" + opts)
 
 
+def _same_title(title):
+    """Есть ли открытое дело с такой же сутью (без учёта регистра и «ё»)."""
+    norm = lambda s: one_line(s).lower().replace("ё", "е")   # noqa: E731
+    for fn in TASK_FILES.values():
+        real = os.path.join(A.WORKDIR, TASK_DIR, fn)
+        for l in (_read_text(real).split("\n") if os.path.isfile(real) else []):
+            m = re.match(r"^- \[(.)\] [ЛРС]-\d+ · (.*)$", l)
+            f = m.group(2).split(" · ") if m and m.group(1) in OPEN_ST else []
+            if len(f) >= 4 and norm(" · ".join(f[2:-1])) == norm(title):
+                return True
+    return False
+
+
 def _save_many(changes, run=None):
     """[(real, старый текст, новый текст)] — копии, запись, журнал; пересборка один раз в конце."""
     for real, old, new in changes:
@@ -942,6 +955,9 @@ def task_add(title, sphere, due="без срока", project="—", who="__ИМ�
         sphere = PROJECT_SPHERE.get(projects[project][1], sphere)
     with _task_lock:
         if not force:
+            if _same_title(title):                             # точный повтор; ниже два одинаковых дела дали бы «подходит несколько»
+                raise GuardError(f"Похожее открытое дело уже есть: «{title}». Обновите его (clodex_task_move, clodex_edit) "
+                                 f"или, если это точно другое, повторите с force=true.")
             try:
                 _, _, _, _, same = _find_task(title, min_score=0.8)   # дубль — почти те же слова
                 raise GuardError(f"Похожее открытое дело уже есть: «{same}». Обновите его (clodex_task_move, clodex_edit) "
