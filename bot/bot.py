@@ -1576,10 +1576,14 @@ def topic_button(chat, msg, parts):
 
 
 def topic_loop():
-    """Раз в час: темы без сообщений 14 дней — спросить, убрать ли. Раз в сутки — забыть темы, которые удалили в самом Telegram."""
+    """Раз в час: темы без сообщений 14 дней — спросить, убрать ли. Раз в сутки — забыть темы, которые удалили в самом Telegram.
+    Режим тем выключен (/topics off) — ничего не делать: тем владелец не видит, а вопросы падали бы в основной чат."""
     checked = 0
     while True:
         try:
+            if not _api("getMe")["result"].get("has_topics_enabled"):
+                time.sleep(3600)
+                continue
             if time.time() - checked > 86400:   # об удалении темы Telegram боту не сообщает; правка с тем же названием это показывает
                 checked = time.time()
                 for tid, t in topics.alive().items():
