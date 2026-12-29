@@ -599,6 +599,29 @@ class TestPultWeb(Base):
             T.task_web("delete", "Л-030")
         self.assertIn("- [ ] Л-030 · 2026-11-20 · t6d · Прислать Стэнли характеристики · __ИМЯ__", self.txt(self.lp))
 
+    def test_conflict_returns_current(self):
+        with self.assertRaises(T.Conflict) as c:
+            T.task_web("edit", "Л-030", {"due": "2026-12-01"}, {"due": "2026-11-19"})
+        self.assertEqual(c.exception.task, {"title": "Прислать Стэнли характеристики", "due": "2026-11-20", "status": "todo"})
+        with self.assertRaises(T.Conflict) as c:
+            T.task_web("close", "Л-029")
+        self.assertIsNone(c.exception.task)
+
+    def test_add_from_panel(self):
+        r = T.task_web_add({"title": "Купить лампу на кухню", "sphere": "личные"})
+        self.assertEqual(r["rid"], "Л-032")
+        self.assertIn("- [ ] Л-032 · без срока · — · Купить лампу на кухню · __ИМЯ__\n", self.txt(self.lp))
+        self.assertIn("  - источник: панель Clodex, ", self.txt(self.lp))
+        with self.assertRaises(GuardError):              # похожее уже есть
+            T.task_web_add({"title": "Купить лампу на кухню", "sphere": "личные"})
+        self.assertEqual(T.task_web_add({"title": "Купить лампу на кухню", "sphere": "личные", "force": "1"})["rid"], "Л-033")
+        for bad in ({"title": "ой", "sphere": "личные"}, {"title": "Купить лампу"}, {"title": "Купить стол", "sphere": "личные", "due": "завтра"}):
+            with self.assertRaises(GuardError, msg=str(bad)):
+                T.task_web_add(bad)
+        with self.assertRaises(GuardError):              # одинаковых уже два — третье без force всё равно не пишем
+            T.task_web_add({"title": "Купить лампу на кухню", "sphere": "личные"})
+        self.assertEqual(len(self.calls), 2)
+
     def test_close_and_cancel(self):
         T.task_web("close", "Л-030", expect={"due": "2026-11-20"})
         T.task_web("cancel", "Л-031", expect={"status": "wait"})
@@ -627,6 +650,10 @@ class TestPultWeb(Base):
             self.assertEqual(r.status_code, 409)
             self.assertEqual(c.post("/api/tasks", headers=ok, json={"op": "edit", "rid": "Л-030", "fields": {"due": "завтра"}}).status_code, 400)
             self.assertEqual(c.post("/api/tasks", headers=ok, content=b"not json").status_code, 400)
+            r = c.post("/api/tasks", headers=ok, json={"op": "edit", "rid": "Л-030", "fields": {"due": "2026-12-03"}, "expect": {"due": "2026-11-20"}})
+            self.assertEqual(r.json()["task"]["due"], "2026-12-02")
+            r = c.post("/api/tasks", headers=ok, json={"op": "add", "fields": {"title": "Проверить добавление", "sphere": "личные"}})
+            self.assertEqual((r.status_code, r.json()["rid"]), (200, "Л-032"))
             self.assertEqual(c.post("/api/tasks", headers=ok, json={"op": "close", "rid": "Л-030", "fields": [1]}).status_code, 400)
         self.assertIn("Л-030 · 2026-12-02", self.txt(self.lp))
 
