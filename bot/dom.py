@@ -10,6 +10,8 @@
   dom.py climate on|off           — ночное поддержание температуры в спальне
   dom.py climate status           — что сейчас: окно, цель, температура, скорость, когда следующий шаг
   dom.py climate tick [проба]     — шаг регулятора (таймер dom-climate, раз в 10 минут); проба — показать, ничего не меняя
+  dom.py kids on|off|status       — расписание бризера в детской
+  dom.py kids tick [проба]        — шаг расписания детской (тот же таймер dom-climate)
 
 Ночной климат. В окне (по умолчанию 21:00–10:00) бризер держит в спальне цель по комнатному датчику:
 бризер своих датчиков не имеет, греет входящий воздух до заданной температуры, поэтому регулятор меняет
@@ -18,6 +20,12 @@
 Выше порога CO₂ скорость не опускается ниже третьей: спальню надо проветривать, даже когда по теплу не нужно.
 В начале окна прежние настройки бризера запоминаются и в конце окна возвращаются — днём он работает как раньше.
 Выключили бризер руками среди ночи — регулятор отступает до следующего вечера и больше не включает.
+
+Детская. Бризер «Толчек» своих показаний не отдаёт (в API поля есть, но в них нули даже на включённом
+приборе — проверено 2026-12-31), отдельного датчика в комнате нет, поэтому детская работает по часам,
+без обратной связи: 21:00 — нагрев выключить, продув на YKID_AIRSPEED (проветрить комнату к 21 °C);
+23:00 — скорость YKID_SPEED и нагрев YKID_TEMP; 10:00 — бризер выключить. Настройки применяются один раз
+на границе часа, а не каждые 10 минут: выключил или перекрутил руками — до следующей границы не трогаем.
 
 Настройки — /root/.config/yandex-dom.env (600):
   YDOM_TOKEN   — токен Яндекса (права iot:view, iot:control)
@@ -28,6 +36,9 @@
   YDOM_SPEED   — наибольшая скорость ночью (4: пятая и шестая слышно)
   YDOM_CO2     — порог CO₂, ppm (1000)
   YDOM_HOME    — название дома в приложении («Мой дом»), YDOM_HOME2 — дачного
+  YKID_DEVICE  — бризер в детской («Толчек»)
+  YKID_AIR / YKID_WARM / YKID_OFF — часы расписания (21:00 / 23:00 / 10:00)
+  YKID_AIRSPEED / YKID_SPEED / YKID_TEMP — скорость продува, ночная скорость, нагрев ночью (3 / 2 / 23)
 Состояние регулятора — рядом, yandex-dom.state; замеры ночей — /root/Claude_кэш/dom-climate.csv. Названия устройств — как в приложении «Дом с Алисой».
 Токен живёт около года; протух — в ответе будет «Яндекс не принял токен», новый получать по
 04_Системные файлы/06_Доступы/Доступы.md, раздел «Умный дом Яндекса»."""
@@ -48,7 +59,9 @@ class Err(Exception):
 
 def conf():
     out = {"YDOM_SENSOR": "Датчик воздуха", "YDOM_DEVICE": "Бризер", "YDOM_TARGET": "21",
-           "YDOM_WINDOW": "21:00-10:00", "YDOM_SPEED": "4", "YDOM_CO2": "1000", "YDOM_HOME": "Мой дом"}
+           "YDOM_WINDOW": "21:00-10:00", "YDOM_SPEED": "4", "YDOM_CO2": "1000", "YDOM_HOME": "Мой дом",
+           "YKID_DEVICE": "Толчек", "YKID_AIR": "21:00", "YKID_WARM": "23:00", "YKID_OFF": "10:00",
+           "YKID_AIRSPEED": "3", "YKID_SPEED": "2", "YKID_TEMP": "23"}
     try:
         with open(CONF, encoding="utf-8") as f:
             for line in f:
@@ -317,6 +330,100 @@ def climate_tick(cfg, token, talk=False, dry=False):
     return f"В спальне {znak(t, ' °C')}, цель {znak(target, ' °C', 0)}, CO₂ {int(co2) if co2 else '—'} → {tail}."
 
 
+PHASES = {"air": "продув", "warm": "тепло на ночь", "off": "выключено"}
+
+
+def kids_phase(cfg, now):
+    """Какой кусок суток идёт в детской и когда он начался. Границы — три часа из настроек."""
+    best = None
+    for key, name in (("YKID_OFF", "off"), ("YKID_AIR", "air"), ("YKID_WARM", "warm")):
+        hh, mm = (int(x) for x in cfg[key].strip().split(":"))
+        for day in (0, -1):
+            t = (now + timedelta(days=day)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if t <= now and (best is None or t > best[0]):
+                best = (t, name)
+    return best[1], best[0]
+
+
+def kids_next(cfg, now):
+    """Ближайшая будущая граница расписания — для статуса."""
+    best = None
+    for key in ("YKID_OFF", "YKID_AIR", "YKID_WARM"):
+        hh, mm = (int(x) for x in cfg[key].strip().split(":"))
+        for day in (0, 1):
+            t = (now + timedelta(days=day)).replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if t > now and (best is None or t < best):
+                best = t
+    return best
+
+
+def kids_wanted(cfg, phase):
+    """Что должно стоять на бризере в этот кусок суток: включён, скорость, нагрев."""
+    if phase == "air":        # вечером гоним свежий воздух без подогрева — остудить комнату к 21 °C
+        return True, int(cfg["YKID_AIRSPEED"]), 0.0
+    if phase == "warm":       # ночью тихая скорость и тёплый воздух
+        return True, int(cfg["YKID_SPEED"]), float(cfg["YKID_TEMP"])
+    return False, None, None  # днём прибор не нужен
+
+
+def kids_tick(cfg, token, dry=False):
+    """Шаг расписания детской. Настройки ставим один раз на границе часа: между границами
+    прибор в руках хозяев. Возвращает строку для журнала."""
+    st = state()
+    now = datetime.now()
+    if not st.get("kids_on"):
+        return "Расписание детской выключено."
+    phase, since = kids_phase(cfg, now)
+    mark = since.strftime("%Y-%m-%d %H:%M") + " " + phase
+    if st.get("kids_mark") == mark:
+        return f"Детская: {PHASES[phase]} с {since.strftime('%H:%M')} — уже выставлено."
+    devs, _ = house(token)
+    dev = pick(devs, cfg["YKID_DEVICE"], cfg["YDOM_HOME"])
+    cur = live(token, dev)
+    on, speed, warm = kids_wanted(cfg, phase)
+    acts, what = [], []
+    if cur["caps"].get("on") is not on:
+        acts.append(a_onoff(on)); what.append("включил" if on else "выключил")
+    if on:
+        if cur["caps"].get("fan_speed") != SPEEDS[speed - 1]:
+            acts.append(a_speed(speed)); what.append(f"скорость {speed}")
+        if cur["caps"].get("temperature") != warm:
+            acts.append(a_temp(warm))
+            what.append("нагрев выключил" if warm == 0 else f"нагрев до {znak(warm, ' °C', 0)}")
+    if acts and not dry:
+        act(token, dev, acts)
+    if not dry:
+        st["kids_mark"] = mark
+        st["kids_last"] = now.strftime("%Y-%m-%d %H:%M")
+        save_state(st)
+    tail = ", ".join(what) if what else "всё как надо"
+    if dry:
+        tail = "сделал бы: " + tail
+    return f"Детская, {PHASES[phase]} с {since.strftime('%H:%M')} → {tail}."
+
+
+def kids_status(cfg, token):
+    st = state()
+    now = datetime.now()
+    phase, since = kids_phase(cfg, now)
+    lines = ["🧒 Расписание детской: " + ("включено" if st.get("kids_on") else "выключено"),
+             f"{cfg['YKID_AIR']} — нагрев 0 и продув на скорости {cfg['YKID_AIRSPEED']}; "
+             f"{cfg['YKID_WARM']} — скорость {cfg['YKID_SPEED']} и нагрев {cfg['YKID_TEMP']} °C; "
+             f"{cfg['YKID_OFF']} — выключить.",
+             f"Сейчас {PHASES[phase]} (с {since.strftime('%H:%M')}), дальше {kids_next(cfg, now).strftime('%d.%m %H:%M')}.",
+             "Своего датчика в детской нет — расписание идёт по часам, температуру в комнате я не вижу."]
+    if st.get("kids_last"):
+        lines.append(f"Последний шаг {st['kids_last']}.")
+    try:
+        dev = pick(house(token)[0], cfg["YKID_DEVICE"], cfg["YDOM_HOME"])
+        c = live(token, dev)["caps"]
+        lines.append(f"Бризер «{dev['name']}»: {'включён' if c.get('on') else 'выключен'}, "
+                     f"скорость {NAMES.get(c.get('fan_speed'), '—')}, нагрев до {znak(c.get('temperature'), ' °C', 0)}.")
+    except Err as e:
+        lines.append("⚠️ " + str(e))
+    return "\n".join(lines)
+
+
 def climate_status(cfg, token):
     st = state()
     now = datetime.now()
@@ -363,6 +470,22 @@ def main():
                 print(climate_tick(cfg, token, dry="проба" in a))
                 return 0
             print(climate_status(cfg, token))
+            return 0
+        if cmd == "kids":
+            sub = a[1] if len(a) > 1 else "status"
+            if sub in ("on", "off"):
+                st = state()
+                st["kids_on"] = sub == "on"
+                if sub == "off":
+                    st.pop("kids_mark", None)
+                save_state(st)
+                print("Расписание детской " + ("включено. " + kids_tick(cfg, token)
+                                              if sub == "on" else "выключено, бризер оставил как есть."))
+                return 0
+            if sub == "tick":
+                print(kids_tick(cfg, token, dry="проба" in a))
+                return 0
+            print(kids_status(cfg, token))
             return 0
         home = cfg.get("YDOM_HOME2", "") if (len(a) > 1 and a[-1].lower() in ("дача", "дачa")) else cfg["YDOM_HOME"]
         devs, _ = house(token)
