@@ -1,0 +1,37 @@
+[Unit]
+Description=Agent button for the Diktovka iPhone app (read-only answers from the owner's notes)
+After=network.target
+ConditionPathExists=/root/.config/diktovka.token
+[Service]
+DynamicUser=yes
+EnvironmentFile=/root/.config/claude-token
+LoadCredential=diktovka.token:/root/.config/diktovka.token
+StateDirectory=diktovka-agent
+Environment=HOME=/var/lib/diktovka-agent
+Environment=DIKTOVKA_CLAUDE=/run/diktovka-agent-code/claude
+ExecStart=/usr/bin/python3 /run/diktovka-agent-code/diktovka_agent.py
+# видит только себя, программу claude и три папки базы — и только на чтение; пароли, оцифрованные документы, бот и ключи закрыты
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectProc=invisible
+TemporaryFileSystem=/Users:ro
+BindReadOnlyPaths=/root/tg-bot/diktovka.py:/run/diktovka-agent-code/diktovka.py
+BindReadOnlyPaths=/root/tg-bot/diktovka_agent.py:/run/diktovka-agent-code/diktovka_agent.py
+BindReadOnlyPaths=/root/.local/bin/claude:/run/diktovka-agent-code/claude
+BindReadOnlyPaths="__WORKDIR__/01_Главный контекст"
+BindReadOnlyPaths="__WORKDIR__/02_Глубокий контекст"
+BindReadOnlyPaths="__WORKDIR__/03_Проекты"
+InaccessiblePaths="-__WORKDIR__/02_Глубокий контекст/13_Оцифрованные документы"
+InaccessiblePaths="-__WORKDIR__/02_Глубокий контекст/10_Документы"
+# часть файлов базы приходит с правами «только владелец» (600): без этого агент их молча не увидит. Только чтение; чужое закрываем
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+InaccessiblePaths=-/etc/shadow -/etc/gshadow -/etc/ssh -/etc/letsencrypt -/etc/nginx -/var/backups -/var/log -/var/spool
+MemoryMax=1200M
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

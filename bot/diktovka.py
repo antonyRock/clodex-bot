@@ -4,7 +4,7 @@
 Слушает 127.0.0.1:8098, снаружи — nginx: https://<домен>/api/diktovka/… с заголовком «Authorization: Bearer <ключ>».
   POST /run    {"prompt": команда, "text": текст, "model": haiku | sonnet | opus | luna | sol | astra, "effort": low | medium | high} → {"text": ответ}
   POST /warm   заранее запустить выбранный ИИ, чтобы ответ пришёл быстрее
-  GET  /ai     какие ИИ подключены: {"claude": true, "chatgpt": false}
+  GET  /ai     какие ИИ подключены: {"claude": true, "chatgpt": false, "agent": true}; agent — кнопка «Агент», служба diktovka_agent.py
   POST /diary  {"items": [диктовки и команды]} → в свой ящик; в дневник их переписывает diktovka_diary.py
   GET  /slovar общий словарь диктовки (slovar.json)
 
@@ -14,7 +14,7 @@ ChatGPT работает через программу Codex со своим в�
 тексты команд не сохраняются и в журнал не пишутся — только длина и время ответа. Хранится лишь то, что телефон сам прислал
 в /diary: приложение делает это, только если владелец включил дневник.
 """
-import hmac, json, math, os, queue, re, signal, subprocess, threading, time
+import hmac, json, math, os, queue, re, signal, socket, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("DIKTOVKA_PORT", "8098"))
@@ -170,6 +170,15 @@ def make(kind):
     return (Gpt if kind[0] in GPT else Worker)(kind)
 
 
+def agent():
+    """Служба кнопки «Агент» запущена. Она отдельная: этой базу видеть нельзя."""
+    try:
+        socket.create_connection(("127.0.0.1", int(os.environ.get("DIKTOVKA_AGENT_PORT", "8103"))), 1).close()
+        return True
+    except OSError:
+        return False
+
+
 lock = threading.Lock()
 spare = None
 busy = threading.BoundedSemaphore(2)      # не больше двух запросов сразу: на сервере мало памяти
@@ -284,7 +293,7 @@ class H(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         if self.path == "/ai":
-            return self.reply(200, {"claude": True, "chatgpt": chatgpt()})
+            return self.reply(200, {"claude": True, "chatgpt": chatgpt(), "agent": agent()})
         if self.path != "/slovar":
             return self.reply(404, {"error": "Нет такого адреса"})
         try:

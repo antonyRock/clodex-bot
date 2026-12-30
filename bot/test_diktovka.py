@@ -25,7 +25,7 @@ else:
     sys.stdin.readline(); print(json.dumps({"type": "result", "result": sys.argv[sys.argv.index("--model") + 1]}), flush=True)
 """ % sys.executable
 open(T + "/fake", "w").write(FAKE); os.chmod(T + "/fake", 0o755)
-os.environ.update(DIKTOVKA_CLAUDE=T + "/fake", DIKTOVKA_CODEX=T + "/fake", HOME=T, CLAUDE_CODE_OAUTH_TOKEN="x")
+os.environ.update(DIKTOVKA_AGENT_PORT="1", DIKTOVKA_CLAUDE=T + "/fake", DIKTOVKA_CODEX=T + "/fake", HOME=T, CLAUDE_CODE_OAUTH_TOKEN="x")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import diktovka as D, diktovka_diary as W
 
@@ -67,11 +67,11 @@ def edit(n, name, src, out="x", prompt=""):
 class Test(unittest.TestCase):
     def test_choice(self):
         login = T + "/codex/auth.json"
-        self.assertEqual(ask(path="/ai", method="GET"), {"claude": True, "chatgpt": False})
+        self.assertEqual(ask(path="/ai", method="GET"), {"claude": True, "chatgpt": False, "agent": False})
         self.assertEqual(ask("sol"), {"error": "ChatGPT на сервере ещё не подключён"})
         self.assertEqual(ask(), {"text": "claude-sonnet-5-6"})
         os.makedirs(os.path.dirname(login), exist_ok=True); open(login, "w").write("{}")
-        self.assertEqual(ask(path="/ai", method="GET"), {"claude": True, "chatgpt": True})
+        self.assertEqual(ask(path="/ai", method="GET"), {"claude": True, "chatgpt": True, "agent": False})
         for m, full in (("luna", "gpt-6-luna low"), ("sol", "gpt-6.2-sol low"), ("astra", "gpt-6.2-astra low"), ("haiku", "claude-haiku-5-5")):
             self.assertEqual(ask(m), {"text": full})
         self.assertEqual(ask("gpt"), {"error": "Сервер не знает такую модель или усилия"})
