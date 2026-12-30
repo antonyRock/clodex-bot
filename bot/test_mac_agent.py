@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Mac-помощник: не ходит через системный прокси VPN (С-308), движок и коннектор «Руки mini» в задаче (С-314).
+"""Mac-помощник: не ходит через системный прокси VPN (С-308), движок и коннектор «Руки mini» в задаче (С-314),
+суточное обновление Claude Code через сервер (2026-12-31).
 Всё внешнее — подменное: HOME временный, вместо Claude и «Рук mini» — заглушки. Запуск: python3 bot/test_mac_agent.py"""
 import http.server, json, os, stat, sys, tempfile, threading, urllib.request
 
@@ -130,5 +131,70 @@ ok("mcp__chrome-agent__click" in task()[1] and "--mcp-config" not in runs[0]["cm
 open(tmp + "/.config/ruki-mini/pauza.json", "w").write("{}")
 r = task(confirmed=True)
 ok(not r[0][0] and "пауза" in r[0][1] and not runs, "на паузе нейросеть не запускается")
+
+# --- суточное обновление Claude Code: через посредник, в фоне, только на постоянной службе ---
+calls, logs, ver, code = [], [], ["2.1.1"], [0]
+
+
+class V:
+    def __init__(self, out, rc=0, err=""):
+        self.stdout, self.returncode, self.stderr = out, rc, err
+
+
+def cli(cmd, **kw):
+    if cmd[1] == "--version":
+        return V(ver[0] + " (Claude Code)")
+    calls.append((cmd, kw["env"]))
+    if code[0]:
+        return V("", code[0], "403 Forbidden")
+    ver[0] = "2.1.2"
+    return V("Successfully updated")
+
+
+def due():
+    t = m.update_claude_due()
+    if t:
+        t.join(10)
+    return bool(t)
+
+
+def mark(shift):
+    json.dump({"next": m.time.time() + shift}, open(m.CLAUDE_MARK, "w"))
+
+
+def left():
+    return json.load(open(m.CLAUDE_MARK))["next"] - m.time.time()
+
+
+m.subprocess.run, m.log = cli, lambda *a: logs.append(" ".join(map(str, a)))
+m.proxy_start, m.proxy_probe = lambda: 5555, lambda: ""
+os.environ.pop("XPC_SERVICE_NAME", None)
+os.environ["MAC_ALWAYS"] = "1"
+ok(not due() and not calls, "Claude Code отдельно не поставлен — ничего не делаем")
+os.makedirs(os.path.dirname(m.CLAUDE_CLI))
+open(m.CLAUDE_CLI, "w").close()
+os.chmod(m.CLAUDE_CLI, 0o755)
+os.environ["MAC_ALWAYS"] = "0"
+ok(not due() and not calls, "не постоянная служба — не обновляем")
+os.environ["MAC_ALWAYS"] = "1"
+ok(due() and calls[0][0] == [m.CLAUDE_CLI, "update"], calls)
+ok(calls[0][1]["HTTPS_PROXY"] == "http://127.0.0.1:5555" and "http_proxy" not in calls[0][1], "через посредник, чужой прокси убран")
+ok("2.1.1 → 2.1.2" in logs[-1] and 23 * 3600 < left() <= 24 * 3600, logs)
+ok(not due() and len(calls) == 1, "в те же сутки второй раз — нет")
+mark(-1)
+ok(due() and "свежий, 2.1.2" in logs[-1], logs)
+mark(-1)
+code[0] = 1
+ok(due() and "403 Forbidden" in logs[-1] and 2 * 3600 < left() <= 3 * 3600, "не вышло — причина в журнале, повтор через 3 часа")
+mark(90 * 24 * 3600)
+ok(due(), "срок в далёком будущем — не ждём")
+open(m.CLAUDE_MARK, "w").write("мусор")
+m.proxy_probe = lambda: "сервер ответил 502"
+ok(due() and "HTTPS_PROXY" not in calls[-1][1] and "502" in logs[-1], "сервер не пустил — напрямую, и это видно в журнале")
+mark(-1)
+with m.claude_updating:
+    k = len(calls)
+    ok(not due() and len(calls) == k, "уже идёт — второе не запускаем")
+ok(not m.claude_updating.locked(), "замок снят")
 m.subprocess.run = real
 print(f"ок: {n} проверок")
