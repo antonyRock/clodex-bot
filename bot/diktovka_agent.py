@@ -135,6 +135,12 @@ ID = re.compile(r"[0-9A-Fa-f-]{36}")
 
 
 class H(base.H):
+    def reply(self, code, obj):
+        try:
+            super().reply(code, obj)
+        except ConnectionError:      # телефон погас или ушёл: ответ подождёт следующего запроса
+            pass
+
     def do_GET(self):
         if not self.allowed():
             return
