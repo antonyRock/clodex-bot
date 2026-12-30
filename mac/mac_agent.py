@@ -30,6 +30,8 @@ Claude — через сервер, без VPN (С-308, 2026-12-24): Anthropic �
 (/api/mac/tunnel, тот же ключ, внутри HTTPS — для провайдера это обычный заход на сайт); всё остальное — напрямую,
 с домашнего адреса. Браузеры и остальной Mac посредник не видят. Сервер не пустил — задача идёт напрямую (сработает,
 если включён VPN), а в ответе сказано, что сервер не пропустил. MAC_CLAUDE_DIRECT=1 — всегда напрямую.
+Тем же путём постоянная служба раз в сутки обновляет отдельно поставленный Claude Code (~/.local/bin/claude, 2026-12-31):
+без VPN сервер обновлений отвечает 403. Обновление идёт в фоне и задачам не мешает; не вышло — повтор через 3 часа.
 
 Настройки — переменные окружения (задаёт ~/bin/mac_agent_run.sh):
   MAC_RELAY      адрес, например https://<домен>/api/mac
@@ -434,23 +436,29 @@ def engine_args():
     return out
 
 
+def server_env(env):
+    """Окружение для claude: к Anthropic — через сервер, без VPN (С-308). Сервер не пустил — напрямую (сработает при
+    включённом VPN). → (окружение, причина отказа сервера или "")."""
+    env = dict(env)
+    for v in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        env.pop(v, None)
+    port, why = proxy_start(), ""
+    if port:
+        why = proxy_probe()
+        if why:
+            log("сервер не пропускает к Anthropic:", why, "— напрямую")
+        else:
+            env["HTTPS_PROXY"] = env["https_proxy"] = f"http://127.0.0.1:{port}"
+            env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    return env, why
+
+
 def engine_claude(text, system, allowed, denied, env, mcp):
     """Claude Code без окна. mcp — файл с коннектором или "". → (ok, ответ, приписка на случай неудачи)."""
     cmd = [claude_bin(), "-p", text, *(["--mcp-config", mcp] if mcp else []), *engine_args(),
            "--output-format", "json", "--append-system-prompt", system,
            "--permission-mode", "default", "--allowedTools", *allowed, "--disallowedTools", *denied]
-    env = dict(env)
-    for v in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
-        env.pop(v, None)
-    # С-308: Claude — к Anthropic через сервер (без VPN); сервер не пустил — напрямую, сработает при включённом VPN
-    port, why = proxy_start(), ""
-    if port:
-        why = proxy_probe()
-        if why:
-            log("сервер не пропускает к Anthropic:", why, "— задача напрямую")
-        else:
-            env["HTTPS_PROXY"] = env["https_proxy"] = f"http://127.0.0.1:{port}"
-            env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    env, why = server_env(env)
     fails0 = proxy["fails"]
     try:
         p = subprocess.run(cmd, cwd=WORK, env=env, capture_output=True, text=True, timeout=TASK_TIMEOUT)
@@ -1248,6 +1256,66 @@ def update_self(hdr):
     os.execv(sys.executable, [sys.executable, me, *sys.argv[1:]])
 
 
+CLAUDE_CLI = f"{HOME}/.local/bin/claude"          # отдельно поставленный Claude Code; расширение VS Code обновляет сам VS Code
+CLAUDE_EVERY, CLAUDE_RETRY = 24 * 3600, 3 * 3600   # вышло — через сутки, не вышло — через 3 часа
+CLAUDE_MARK = f"{HOME}/.config/mac-agent/claude-update.json"   # когда следующий раз: перезапуск службы срок не сбивает
+claude_updating = threading.Lock()
+
+
+def claude_version():
+    try:
+        r = subprocess.run([CLAUDE_CLI, "--version"], capture_output=True, text=True, timeout=60)
+        return (r.stdout.split() or ["?"])[0]
+    except (OSError, subprocess.SubprocessError):
+        return "?"
+
+
+def update_claude():
+    """Обновить Claude Code через сервер, итог — в журнал. True — обновлён или уже свежий."""
+    try:
+        old = claude_version()
+        env, why = server_env(os.environ)
+        p = subprocess.run([CLAUDE_CLI, "update"], cwd=HOME, env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=TASK_TIMEOUT)
+        new = claude_version()
+        if p.returncode == 0 and new != "?":
+            log(f"Claude Code: обновлён {old} → {new}" if new != old else f"Claude Code: свежий, {new}")
+            return True
+        log("Claude Code: обновить не вышло — код", p.returncode, (p.stderr.strip() or p.stdout.strip())[-300:],
+            f"(сервер не пропускает: {why})" if why else "")
+    except Exception as e:
+        log("Claude Code: обновить не вышло —", repr(e)[:300])
+    return False
+
+
+def update_claude_due():
+    """Пора — обновить в фоне: скачивание идёт минуты, задачи бота ждать не должны. Только на постоянной службе."""
+    if not always_on() or not os.access(CLAUDE_CLI, os.X_OK):
+        return None
+    try:
+        with open(CLAUDE_MARK) as f:
+            left = float(json.load(f)["next"]) - time.time()
+    except (OSError, ValueError, KeyError, TypeError):
+        left = 0
+    if 0 < left <= CLAUDE_EVERY or not claude_updating.acquire(blocking=False):   # срок дальше суток — часы переводили
+        return None
+
+    def work():
+        try:
+            wait = CLAUDE_EVERY if update_claude() else CLAUDE_RETRY
+            os.makedirs(os.path.dirname(CLAUDE_MARK), exist_ok=True)
+            with open(CLAUDE_MARK, "w") as f:
+                json.dump({"next": time.time() + wait}, f)
+        except OSError as e:
+            log("Claude Code: срок обновления не записался —", repr(e)[:200])
+        finally:
+            claude_updating.release()
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    return t
+
+
 def always_on():
     """Постоянная служба (Mac mini: LaunchAgent ru.antonyrock.mac-agent, 2026-12-21) работает без «Не спать».
     launchd сам ставит XPC_SERVICE_NAME = имя службы; MAC_ALWAYS=1 — включить вручную."""
@@ -1287,7 +1355,9 @@ def loop():
             return
         if time.time() - checked > UPDATE_EVERY:   # между задачами: идущую задачу перезапуск не прервёт
             checked = time.time()
-            update_self(hdr)
+            if not claude_updating.locked():       # перезапуск оборвал бы посредник посреди скачивания Claude Code
+                update_self(hdr)
+            update_claude_due()
         try:
             r = urllib.request.urlopen(urllib.request.Request(RELAY + "/poll", headers=hdr), timeout=40)
             pause = 0
