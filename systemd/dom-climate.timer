@@ -1,0 +1,7 @@
+[Unit]
+Description=Yandex smart home: climate step every 10 minutes
+[Timer]
+OnCalendar=*-*-* *:00/10:00
+Persistent=false
+[Install]
+WantedBy=timers.target
