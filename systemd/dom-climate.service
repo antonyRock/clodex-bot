@@ -1,0 +1,8 @@
+[Unit]
+Description=Yandex smart home: keep the bedroom at target temperature at night (breezer)
+[Service]
+Type=oneshot
+WorkingDirectory=/root/tg-bot
+Environment=HOME=/root
+ExecStart=/usr/bin/python3 /root/tg-bot/dom.py climate tick
+TimeoutStartSec=180
