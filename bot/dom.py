@@ -27,7 +27,7 @@
   YDOM_SPEED   — наибольшая скорость ночью (4: пятая и шестая слышно)
   YDOM_CO2     — порог CO₂, ppm (1000)
   YDOM_HOME    — название дома в приложении («Мой дом»), YDOM_HOME2 — дачного
-Состояние регулятора — рядом, yandex-dom.state. Названия устройств — как в приложении «Дом с Алисой».
+Состояние регулятора — рядом, yandex-dom.state; замеры ночей — /root/Claude_кэш/dom-climate.csv. Названия устройств — как в приложении «Дом с Алисой».
 Токен живёт около года; протух — в ответе будет «Яндекс не принял токен», новый получать по
 04_Системные файлы/06_Доступы/Доступы.md, раздел «Умный дом Яндекса»."""
 import json, os, sys, time, urllib.error, urllib.request
@@ -36,6 +36,7 @@ from datetime import datetime, timedelta
 API = "https://api.iot.yandex.net/v1.0"
 CONF = os.environ.get("YDOM_CONF") or "/root/.config/yandex-dom.env"
 STATE = CONF.rsplit(".", 1)[0] + ".state"
+LOG = os.environ.get("YDOM_LOG") or "/root/Claude_кэш/dom-climate.csv"   # замеры ночи: по ним видно, держится ли цель
 SPEEDS = ["one", "two", "three", "four", "five", "six"]   # как Яндекс называет скорости обдува
 NAMES = {v: str(i + 1) for i, v in enumerate(SPEEDS)}
 
@@ -293,6 +294,14 @@ def climate_tick(cfg, token, talk=False, dry=False):
         st["last"] = now.strftime("%Y-%m-%d %H:%M")
         st["last_t"] = round(float(t), 1)
         save_state(st)
+        try:    # журнал замеров: по нему считаем, сколько ночи держалась цель
+            new = not os.path.exists(LOG)
+            with open(LOG, "a", encoding="utf-8") as f:
+                if new:
+                    f.write("время;температура;цель;CO2;скорость\n")
+                f.write(f"{now:%Y-%m-%d %H:%M};{round(float(t), 1)};{target};{int(co2) if co2 else ''};{want}\n")
+        except OSError:
+            pass
     tail = (", ".join(what) if what else "всё как надо")
     if dry:
         tail = "сделал бы: " + tail
