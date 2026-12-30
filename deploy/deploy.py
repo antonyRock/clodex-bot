@@ -159,6 +159,9 @@ def main():
             run("systemctl", "restart", "dacha-http")
         else:
             print("Дача: нет /root/.config/dacha.token — служба dacha-http не запущена (ждёт ключа).")
+    if any(rel.endswith(("dom-climate.timer", "dom-climate.service", "dom.py")) for rel, _ in changes) \
+            and os.path.exists("/root/.config/yandex-dom.env"):
+        run("systemctl", "enable", "--now", "dom-climate.timer")   # умный дом: ночная температура в спальне
     if any(rel.endswith(("dacha-dogon.timer", "dacha-dogon.service")) for rel, _ in changes):
         run("systemctl", "enable", "--now", "dacha-dogon.timer")   # отопление: режим тем реле, что были не в сети
     if any(rel.endswith("diktovka-diary.path") for rel, _ in changes) and os.path.exists("/root/.config/diktovka.token"):
