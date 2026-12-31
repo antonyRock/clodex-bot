@@ -486,6 +486,23 @@ class TestServer(Base):
                 self.assertIn("question", t.inputSchema["required"], t.name)
             self.assertLessEqual(len(t.name), 64)
 
+    def test_mozg_model(self):
+        import queue as q, io, json as js
+        from unittest import mock
+        T = sys.modules["clodex_tools"]
+        m = T._ZhivoyMozg.__new__(T._ZhivoyMozg)
+        m.ochered, m.sid, m.model, m.last = q.Queue(), "", "", 0
+        class Stdin(io.StringIO):
+            def write(self, x):                      # вопрос задан — «claude» отвечает
+                for d in ({"type": "assistant", "message": {"model": "<synthetic>"}}, {"type": "assistant", "message": {"model": "claude-opus-5-6"}},
+                          {"type": "result", "result": "да", "session_id": "s"}):
+                    m.ochered.put(js.dumps(d))
+        m.p = mock.Mock(stdin=Stdin())
+        with mock.patch.object(T, "_otvetila", [""]):
+            self.assertIn("модель=" + T.AGENT_MODEL, T.mozg_model())
+            self.assertEqual(m.sprosi("вопрос", 5)[0], "да")
+            self.assertIn("модель=claude-opus-5-6 усилие=", T.mozg_model())
+
     def test_ask_agent_only_speaker(self):
         from fastmcp import Client
         from fastmcp.exceptions import ToolError

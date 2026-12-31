@@ -1293,6 +1293,7 @@ def _agent_cmd(instructions, stream=False, question=None, sid=None):
 # первого слова. Если процесс упал или ответил ошибкой, вопрос доигрывается старым способом.
 LIVE_TTL = float(os.environ.get("CLODEX_AGENT_TTL") or 900)    # закрыть открытый процесс после простоя, секунд
 LIVE_MAX = int(os.environ.get("CLODEX_AGENT_LIVE_MAX") or 3)   # сколько разговоров держим открытыми
+_otvetila = [""]                                               # модель последнего ответа — для пульта колонки
 _live = {}
 _live_lock = threading.Lock()
 
@@ -1304,6 +1305,7 @@ class _ZhivoyMozg:
         self.otpechatok = hashlib.sha256((instructions or "").encode("utf-8")).hexdigest()
         self.ochered = queue.Queue()
         self.sid = ""
+        self.model = ""                                   # какая модель ответила на самом деле
         self.last = time.time()
         env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
         self.p = subprocess.Popen(_agent_cmd(instructions, stream=True), cwd=A.WORKDIR, env=env,
@@ -1350,6 +1352,11 @@ class _ZhivoyMozg:
                 continue
             if d.get("session_id"):
                 self.sid = d["session_id"]
+            if d.get("type") == "assistant":
+                m = str((d.get("message") or {}).get("model") or "")
+                if m.startswith("claude"):                # служебные реплики подписаны «<synthetic>»
+                    self.model = m
+                    _otvetila[0] = m
             if d.get("type") == "result":
                 self.last = time.time()
                 if d.get("is_error"):
@@ -1382,6 +1389,11 @@ def mozg_progrey(instructions="", conv="progrev"):
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+def mozg_model():
+    """Строка для пульта колонки: чем отвечаем. После ответа — та модель, что ответила, до него — из настроек."""
+    return f"модель={_otvetila[0] or AGENT_MODEL} усилие={AGENT_EFFORT}"
 
 
 def ask_agent(question, conversation="", instructions="", run=None):

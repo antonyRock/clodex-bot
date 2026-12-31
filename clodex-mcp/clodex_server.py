@@ -210,7 +210,7 @@ def build(auth=None):
         if not tok or (getattr(tok, "claims", None) or {}).get("client") != "speaker":
             raise ToolError("Эта команда — только для колонки.")
         return await call("clodex_brain_warm", "прогрев", conversation[:60],
-                          lambda: "Агент поднимается." if T.mozg_progrey(instructions, conversation) else "Поднять не вышло.")
+                          lambda: ("Агент поднимается. " if T.mozg_progrey(instructions, conversation) else "Поднять не вышло. ") + T.mozg_model())
 
     @mcp.tool(name="clodex_write")
     async def clodex_write(question: Q, path: Annotated[str, Field(description="Путь от корня Claude_AI; папка должна быть внутри 01_–06_")],
