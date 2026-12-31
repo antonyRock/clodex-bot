@@ -1327,14 +1327,14 @@ _live_lock = threading.Lock()
 class _ZhivoyMozg:
     """Один открытый claude на разговор колонки: вопрос пишем в stdin, ответ читаем из stdout."""
 
-    def __init__(self, instructions):
+    def __init__(self, instructions, sid=None):
         self.otpechatok = hashlib.sha256((instructions or "").encode("utf-8")).hexdigest()
         self.ochered = queue.Queue()
         self.sid = ""
         self.model = ""                                   # какая модель ответила на самом деле
         self.last = time.time()
         env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
-        self.p = subprocess.Popen(_agent_cmd(instructions, stream=True), cwd=A.WORKDIR, env=env,
+        self.p = subprocess.Popen(_agent_cmd(instructions, sid=sid, stream=True), cwd=A.WORKDIR, env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, bufsize=1)
         threading.Thread(target=self._chitay, daemon=True).start()
@@ -1390,8 +1390,17 @@ class _ZhivoyMozg:
                 return (d.get("result") or "").strip(), d.get("num_turns"), d.get("ttft_ms")
 
 
+def _sid_razgovora(conv):
+    """Сессия Claude этого разговора, если он уже начинался."""
+    try:
+        return json.load(open(AGENT_STATE, encoding="utf-8")).get(conv)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _mozg(conv, instructions):
-    """Открытый процесс для этого разговора: поднять, если нет; забытые и устаревшие — закрыть."""
+    """Открытый процесс для этого разговора: поднять, если нет; забытые и устаревшие — закрыть.
+    Разговор уже шёл (перезапуск службы, сменили характер) — поднимаем с его памятью, а не с чистого листа."""
     otp = hashlib.sha256((instructions or "").encode("utf-8")).hexdigest()
     with _live_lock:
         for k, m in list(_live.items()):
@@ -1404,7 +1413,7 @@ def _mozg(conv, instructions):
         if m is None:
             while len(_live) >= LIVE_MAX:
                 _live.pop(min(_live, key=lambda x: _live[x].last)).zakroy()
-            m = _live[conv] = _ZhivoyMozg(instructions)
+            m = _live[conv] = _ZhivoyMozg(instructions, _sid_razgovora(conv))
         return m
 
 

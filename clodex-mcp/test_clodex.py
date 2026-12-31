@@ -460,6 +460,36 @@ class TestAskAgent(Base):
         self.assertRegex(cmd, r"--name Джарвис: \d\d\.\d\d \d\d:\d\d ")                  # по этому имени чат находит Clodex
         self.assertTrue(T.TALKS.startswith(A.CACHE))                                     # эту папку агенту можно читать
 
+    def test_razgovor_posle_perezapuska(self):
+        """Служба перезапустилась посреди разговора — процесс поднимается с его памятью, новый разговор — с чистого листа."""
+        os.makedirs(os.path.dirname(T.AGENT_STATE), exist_ok=True)
+        with open(T.AGENT_STATE, "w", encoding="utf-8") as f:
+            json.dump({"kolonka-7": "sid-7"}, f)
+        cmds, popen, live = [], T.subprocess.Popen, dict(T._live)
+
+        class P:
+            stdin, stdout = None, ()
+
+            def __init__(self, cmd, **k):
+                cmds.append(cmd)
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+        T._live.clear()
+        T.subprocess.Popen = P
+        try:
+            T._mozg("kolonka-7", "")
+            T._mozg("kolonka-8", "")
+        finally:
+            T.subprocess.Popen = popen
+            T._live.clear()
+            T._live.update(live)
+        self.assertEqual(cmds[0][-2:], ["--resume", "sid-7"])
+        self.assertNotIn("--resume", cmds[1])
+
 
 class TestServer(Base):
     """Настоящий MCP-клиент в памяти: схема инструментов, подсказки, отказ чужому."""
