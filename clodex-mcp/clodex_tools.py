@@ -1501,16 +1501,28 @@ def ask_agent(question, conversation="", instructions="", run=None):
         save_talk(question, answer, conv)
         try:
             after = _rules_snapshot()
-            for f in sorted(set(rules_before) | set(after)):
-                if rules_before.get(f) != after.get(f):
-                    rules_notice(f, rules_before.get(f), after.get(f) or "", who="колонка")
+            dela = before is not None and _pults().snapshot() != before
         except Exception:  # noqa: BLE001
-            pass
-        try:
-            if before is not None and _pults().snapshot() != before:    # агент правил дела — пересобрать пульты, как бот
-                rebuild(wait=5)
-        except Exception:  # noqa: BLE001
-            pass
+            after, dela = rules_before, False
+
+        def posle():
+            """Ответ этого не ждёт: пересборка пультов занимала до 5 секунд, а колонка в это время молчала (2026-12-31)."""
+            try:
+                for f in sorted(set(rules_before) | set(after)):
+                    if rules_before.get(f) != after.get(f):
+                        rules_notice(f, rules_before.get(f), after.get(f) or "", who="колонка")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if dela:                                      # агент правил дела — пересобрать пульты, как бот
+                    rebuild(wait=5)
+            except Exception:  # noqa: BLE001
+                pass
+
+        if run is None:
+            threading.Thread(target=posle, daemon=True).start()
+        else:                                                 # тесты смотрят на итог сразу
+            posle()
         return answer
 
 
