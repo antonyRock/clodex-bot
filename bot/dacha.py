@@ -8,6 +8,8 @@
   dacha.py mode прогрев      — 26 / 27 °C; бойлер включить
   dacha.py mode <режим> мама — то же во втором доме; зимний там: греть только комнаты с водой, остальные реле выключить; бойлер не трогает
   dacha.py mode <режим> [мама] проба — показать, что изменится, ничего не меняя
+  dacha.py room <комната> on|off|<градусы> [мама] [проба] — один обогреватель: on — границы «Комфорта», off — границы «Зимнего»
+                               (комнаты без воды во втором доме — совсем выключить), градусы 5–27 — держать столько (включать на 1 ниже)
   dacha.py dogon             — отправить последний режим тем, кто его не получил (таймер dacha-dogon, раз в 5 минут)
 
 Кто не получил приказ (не в сети, не подтвердил), записан в .pending рядом с настройками; новый режим эту запись заменяет.
@@ -22,7 +24,7 @@ EWL_HOME_COMFORT="Детская=24-26,Туалет (2 этаж)=25-26" — ко
 (имя — как у реле, скобки и пробелы можно, регистр не важен; между комнатами запятая);
 EWL_HOME2, EWL_HOME2_WINTER="Кухня=3-6,Ванная=4-6" — комнаты с водой второго дома. Ключ входа — рядом, .token.
 Облако пускает один вход на приложение: вход с другого компьютера гасит ключ — тогда скрипт входит заново сам."""
-import base64, copy, fcntl, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, copy, fcntl, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ewelink_sign import APPID, REGIONS, sign
@@ -377,6 +379,53 @@ def set_mode(cl, name, second=False, dry=False):
     return "\n".join(out + ["", report(home, devs, cl.c["EWL_BOILER"], second, {} if second else rooms(cl, "EWL_HOME_COMFORT"), told=True)]), done == len(hs) and b_ok
 
 
+def find_room(hs, name):
+    """Обогреватель по названию комнаты: полное совпадение, иначе по началам слов («кухне» → «Кухня»). Не угадываем."""
+    n = " ".join(name.lower().replace("ё", "е").split())
+    names = {d["deviceid"]: (d.get("name") or "").lower().replace("ё", "е") for d in hs}
+    hit = [d for d in hs if names[d["deviceid"]] == n]
+    if not hit:
+        stems = [w[:max(4, len(w) - 2)] for w in re.findall(r"[а-яa-z0-9]+", n)]
+        hit = [d for d in hs if stems and all(any(w.startswith(x) for w in re.findall(r"[а-яa-z0-9]+", names[d["deviceid"]])) for x in stems)]
+    if len(hit) != 1:
+        raise Err((f"Под «{name}» подходит несколько обогревателей: " if hit else f"Нет обогревателя «{name}». Есть: ")
+                  + ", ".join(d.get("name") or "?" for d in hit or hs) + ". Ничего не менял.")
+    return hit[0]
+
+
+def set_room(cl, name, order, second=False, dry=False):
+    """Один обогреватель. «Выключить» не снимает защиту от мороза там, где есть вода: это границы «Зимнего»."""
+    t = num(order.replace(",", "."))
+    if order not in ("on", "off") and (t is None or not 5 <= t <= 27):
+        raise Err("Обогревателю можно сказать on, off или градусы от 5 до 27.")
+    home, want_of, _ = plan(cl, "зимний" if order == "off" else "комфорт", second)
+    devs = cl.homes().get(home)
+    if devs is None:
+        raise Err(f"В eWeLink нет дома «{home}».")
+    d = find_room(heaters(devs), name)
+    want = (t - 1, t) if t is not None else want_of(d)
+    what = "выключен" if want is None else f"держит {g(want[0])}–{g(want[1])} °C"
+    if not d.get("online"):
+        raise Err(f"{home}, {d['name']}: не в сети, приказ не отправлен.")
+    if custom(d):
+        raise Err(f"{home}, {d['name']}: своя программа «Авто», не трогал.")
+    if dry:
+        return f"Проба, ничего не меняю. {home}, {d['name']}: будет — {what}."
+    w = pending().get(home)
+    if w and d["deviceid"] in w["ids"]:   # прежний режим это реле больше не догоняет: новый приказ важнее
+        remember(home, w["mode"], w["second"], {i: v for i, v in w["ids"].items() if i != d["deviceid"]}, w["ts"])
+    for _ in (0, 1):
+        if not matches(d, want):
+            cl.set(d["deviceid"], params(d, want))
+            time.sleep(4 * (PAUSE > 0))
+            d = next(x for x in cl.homes()[home] if x["deviceid"] == d["deviceid"])
+    if not matches(d, want):
+        raise Err(f"{home}, {d['name']}: реле не подтвердило приказ.")
+    now = num(d["params"].get("currentTemperature"))
+    return f"✅ {home}, {d['name']}: {what}" + ("" if now is None else f"; сейчас {g(now)} °C") + (
+        ". Совсем не выключен: при морозе защищает воду" if order == "off" and want else "") + "."
+
+
 def dogon(cl):
     """Отправить режим только тем, кто его не получил и появился в сети. Возвращает текст для владельца или ""."""
     out, homes = [], cl.homes()
@@ -433,6 +482,14 @@ def main(a):
             text, ok = set_mode(cl, a[1], "мама" in a[2:], "проба" in a[2:])
         print(text)
         return 0 if ok else 1
+    tail = [x for x in a[1:] if x in ("мама", "проба")]
+    body = [x for x in a[1:] if x not in ("мама", "проба")]
+    if a and a[0] == "room" and len(body) >= 2:
+        cl = Cloud()
+        with open(CONF + ".lock", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            print(set_room(cl, " ".join(body[:-1]), body[-1], "мама" in tail, "проба" in tail))
+        return 0
     if a == ["dogon"]:
         if not pending():
             return 0

@@ -431,6 +431,13 @@ class TestAskAgent(Base):
         self.assertIn("Read(//root/doctor-stats/installs.json)", calls[0][0])            # колонка видит установки «Доктора»
         dis = calls[0][0][calls[0][0].index("--disallowedTools") + 1:]
         self.assertIn(f"Edit(/{A.WORKDIR}/CLAUDE.md)", dis)                              # корневые правила колонке закрыты
+        allow = calls[0][0][calls[0][0].index("--allowedTools") + 1:calls[0][0].index("--disallowedTools")]
+        bash = [c for c in allow if c.startswith("Bash(")]
+        self.assertIn("Bash(/usr/bin/python3 /root/tg-bot/dom.py:*)", bash)               # дом, дача, службы — разрешены
+        self.assertIn("Bash(/usr/bin/python3 /root/tg-bot/dacha.py room:*)", bash)
+        self.assertIn("Bash(/usr/bin/python3 /root/tg-bot/sluzhby.py:*)", bash)
+        self.assertTrue(all("python3 " in c for c in bash) and "Bash" not in allow)        # но не командная строка целиком
+        self.assertFalse([c for c in dis if c.startswith("Bash(")])                       # разрешённое не уезжает в запреты
         self.assertFalse([c for c in calls[0][0] if "doctor-stats" in c and ("errors" in c or "logs" in c or "**" in c)])
         with self.assertRaises(GuardError):
             T.ask_agent("", run=fake)
@@ -469,13 +476,14 @@ class TestServer(Base):
             async with Client(self.mcp) as c:
                 return await c.list_tools()
         tools = {t.name: t for t in self.run_async(go())}
-        self.assertEqual(len(tools), 26)   # +3 Mac-помощника (2026-12-05), +clodex_youtube (2026-12-07), +2 дача (2026-12-26)
+        self.assertEqual(len(tools), 27)   # +3 Mac-помощника (2026-12-05), +clodex_youtube (2026-12-07), +2 дача (2026-12-26), +прогрев (2026-12-31)
         for name in ("clodex_start", "clodex_read", "clodex_search", "clodex_tasks", "clodex_list", "clodex_status", "clodex_reminders"):
             self.assertTrue(tools[name].annotations.readOnlyHint, name)
         for name in ("clodex_edit", "clodex_write", "clodex_append", "clodex_move"):
             self.assertFalse(tools[name].annotations and tools[name].annotations.readOnlyHint, name)
         for t in tools.values():
-            self.assertIn("question", t.inputSchema["required"], t.name)
+            if t.name != "clodex_brain_warm":   # прогрев — без вопроса: его ещё не задали
+                self.assertIn("question", t.inputSchema["required"], t.name)
             self.assertLessEqual(len(t.name), 64)
 
     def test_ask_agent_only_speaker(self):

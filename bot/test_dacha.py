@@ -265,6 +265,48 @@ class T(unittest.TestCase):
         self.assertIn("Кабинет", self.dogon())
         self.assertEqual(self.f.sets, [("k", {"mainSwitch": "off", "deviceType": "normal", "switch": "off"})])
 
+    def test_room(self):
+        self.assertIn("Кухня: держит 23–24 °C", self.run_("room", "кухне", "on")[1])
+        self.assertEqual({i for i, _ in self.f.sets}, {"a"})   # соседние реле и бойлер не тронуты
+        self.assertIn("защищает воду", self.run_("room", "кухня", "off")[1])
+        self.assertEqual(D.limits(self.f.homes["Дом"][0]), (5, 7, True))
+        self.run_("room", "Спальня", "22")
+        self.assertEqual(D.limits(self.f.homes["Дом"][1]), (21, 22, True))
+        self.f.sets.clear()
+        self.assertIn("Проба", self.run_("room", "Спальня", "on", "проба")[1])
+        self.assertEqual(self.f.sets, [])
+        for bad in (["room", "веранда", "on"], ["room", "кухня", "40"], ["room", "кухня", "может"]):
+            with self.assertRaises(D.Err):
+                D.main(bad)
+        self.assertEqual(self.f.sets, [])
+
+    def test_room_mama(self):
+        self.run_("room", "кабинет", "off", "мама")   # воды нет — выключается совсем
+        self.assertEqual(self.f.sets, [("k", {"mainSwitch": "off", "deviceType": "normal", "switch": "off"})])
+        self.run_("room", "зал", "on", "мама")
+        self.assertEqual(D.limits(self.f.homes["Второй"][0]), (23, 24, True))
+        self.run_("room", "зал", "off", "мама")       # комната с водой — остаётся защита
+        self.assertEqual(D.limits(self.f.homes["Второй"][0]), (3, 6, True))
+
+    def test_room_beats_pending(self):
+        a = self.f.homes["Дом"][0]
+        a["online"] = False
+        self.run_("mode", "зимний")
+        with self.assertRaisesRegex(D.Err, "не в сети"):
+            D.main(["room", "кухня", "on"])
+        self.assertIn("Дом", D.pending())             # приказ не ушёл — прежний режим ждёт дальше
+        a["online"] = True
+        self.run_("room", "кухня", "on")
+        self.dogon()
+        self.assertEqual(D.limits(a), (23, 24, True))
+
+    def test_room_ambiguous(self):
+        self.f.homes["Дом"] += [th("t2", "Туалет (2 этаж)", "8"), th("tm", "Туалет (М)", "8")]
+        with self.assertRaisesRegex(D.Err, "несколько"):
+            D.main(["room", "туалет", "on"])
+        self.run_("room", "туалет 2 этаж", "on")
+        self.assertEqual({i for i, _ in self.f.sets}, {"t2"})
+
     def test_token(self):
         self.run_("report")
         self.run_("report")
