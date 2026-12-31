@@ -442,6 +442,24 @@ class TestAskAgent(Base):
         with self.assertRaises(GuardError):
             T.ask_agent("", run=fake)
 
+    def test_talks_by_day(self):
+        import shutil
+        from datetime import datetime
+        shutil.rmtree(T.TALKS, ignore_errors=True)
+        T.save_talk("какие\nдела?", "Три  дела.", "kolonka-1", datetime(2026, 12, 31, 23, 59))
+        T.save_talk("а завтра?", "Ни одного.", "kolonka-1", datetime(2026, 12, 31, 23, 59))
+        T.save_talk("доброе утро", "Доброе.", "kolonka-2", datetime(2027, 1, 1, 8, 5))
+        T.save_talk("проверка", "ок", "proba-1"); T.save_talk("без разговора", "ок", "")
+        f = os.path.join(T.TALKS, "2026-12", "2026-12-31.md")
+        self.assertEqual(open(f, encoding="utf-8").read(), "23:59 · вопрос: какие дела?\n      ответ: Три дела.\n"
+                                                           "23:59 · вопрос: а завтра?\n      ответ: Ни одного.\n")
+        self.assertEqual(sorted(os.listdir(T.TALKS)), ["2026-12", "2027-01"])
+        self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)
+        cmd = " ".join(T._agent_cmd("", question="q"))
+        self.assertIn(T.TALKS, cmd)
+        self.assertRegex(cmd, r"--name Джарвис: \d\d\.\d\d \d\d:\d\d ")                  # по этому имени чат находит Clodex
+        self.assertTrue(T.TALKS.startswith(A.CACHE))                                     # эту папку агенту можно читать
+
 
 class TestServer(Base):
     """Настоящий MCP-клиент в памяти: схема инструментов, подсказки, отказ чужому."""

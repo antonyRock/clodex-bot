@@ -41,7 +41,9 @@ SECRET_GLOBS = ["/root/.config/*.env*", "/root/.config/agent-settings.json", "/r
 
 def run(cmd, timeout=60):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        # У службы MCP в PATH нет sbin: ufw и sshd не находились, и патруль называл файрвол выключенным.
+        env = dict(os.environ, PATH=os.environ.get("PATH", "/usr/bin:/bin") + ":/usr/local/sbin:/usr/sbin:/sbin")
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env).stdout
     except Exception:
         return ""
 
