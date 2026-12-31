@@ -6,6 +6,7 @@ import collections
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -1242,6 +1243,129 @@ def _rules_snapshot():
     return out
 
 
+def _agent_cmd(instructions, stream=False, question=None, sid=None):
+    """Запуск агента колонки: одинаковые права и правила для живого процесса и для запасного claude -p."""
+    W, C = A.WORKDIR, A.CACHE
+    cmd = [CLAUDE_BIN, "-p"]
+    if question is not None:
+        cmd.append(question)
+    if stream:                                            # живой процесс: вопросы приходят в stdin строками JSON
+        cmd += ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+    else:
+        cmd += ["--output-format", "json"]
+    cmd += ["--model", AGENT_MODEL, "--effort", AGENT_EFFORT,
+            "--permission-mode", "default", "--append-system-prompt", VOICE_SYS + ("\n\n" + instructions if instructions else ""),
+            "--allowedTools", f"Read(/{W}/**)", f"Edit(/{W}/**)", f"Read(/{C}/**)", "Glob", "Grep", "WebSearch", "WebFetch"]
+    cmd += [f"Read(/{DOCTOR_DATA}/{n})" for n in DOCTOR_READ]
+    cmd += ["--disallowedTools", f"Edit(/{W}/CLAUDE.md)", f"Edit(/{W}/AGENTS.md)", f"Edit(/{W}/**/AGENTS.md)",
+            f"Edit(/{W}/.машина.md)", f"Edit(/{W}/.stignore)"]
+    try:
+        cmd += [f"Bash({c})" for c in _pults().bash_commands()]
+    except Exception:  # noqa: BLE001
+        pass
+    if sid:
+        cmd += ["--resume", sid]
+    return cmd
+
+
+# ── Живой мозг колонки (2026-12-31) ──────────────────────────────────────────
+# Раньше на каждый вопрос запускался новый `claude -p`. Замер на сервере: весь ответ 2,8 с, из них
+# сам запрос к модели 0,9 с, а около 1,9 с — запуск процесса и чтение правил базы. Теперь процесс
+# стоит открытым и ждёт следующий вопрос в stdin: тот же вопрос — 0,8 с, второй подряд — 0,7 с до
+# первого слова. Если процесс упал или ответил ошибкой, вопрос доигрывается старым способом.
+LIVE_TTL = float(os.environ.get("CLODEX_AGENT_TTL") or 900)    # закрыть открытый процесс после простоя, секунд
+LIVE_MAX = int(os.environ.get("CLODEX_AGENT_LIVE_MAX") or 3)   # сколько разговоров держим открытыми
+_live = {}
+_live_lock = threading.Lock()
+
+
+class _ZhivoyMozg:
+    """Один открытый claude на разговор колонки: вопрос пишем в stdin, ответ читаем из stdout."""
+
+    def __init__(self, instructions):
+        self.otpechatok = hashlib.sha256((instructions or "").encode("utf-8")).hexdigest()
+        self.ochered = queue.Queue()
+        self.sid = ""
+        self.last = time.time()
+        env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+        self.p = subprocess.Popen(_agent_cmd(instructions, stream=True), cwd=A.WORKDIR, env=env,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        threading.Thread(target=self._chitay, daemon=True).start()
+
+    def _chitay(self):
+        try:
+            for line in self.p.stdout:
+                self.ochered.put(line)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self.ochered.put(None)
+
+    def zhiv(self):
+        return self.p.poll() is None
+
+    def zakroy(self):
+        for shag in (lambda: self.p.stdin.close(), self.p.terminate):
+            try:
+                shag()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def sprosi(self, vopros, timeout):
+        while True:                                       # хвост прошлого ответа в очереди не оставляем
+            try:
+                self.ochered.get_nowait()
+            except queue.Empty:
+                break
+        self.p.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": vopros}]}}, ensure_ascii=False) + "\n")
+        self.p.stdin.flush()
+        do = time.time() + timeout
+        while True:
+            line = self.ochered.get(timeout=max(0.2, do - time.time()))   # queue.Empty — наверх, к запасному пути
+            if line is None:
+                raise RuntimeError("мозг закрылся")
+            try:
+                d = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            if d.get("session_id"):
+                self.sid = d["session_id"]
+            if d.get("type") == "result":
+                self.last = time.time()
+                if d.get("is_error"):
+                    raise RuntimeError(str(d.get("result"))[:200])
+                return (d.get("result") or "").strip(), d.get("num_turns"), d.get("ttft_ms")
+
+
+def _mozg(conv, instructions):
+    """Открытый процесс для этого разговора: поднять, если нет; забытые и устаревшие — закрыть."""
+    otp = hashlib.sha256((instructions or "").encode("utf-8")).hexdigest()
+    with _live_lock:
+        for k, m in list(_live.items()):
+            if not m.zhiv() or time.time() - m.last > LIVE_TTL:
+                _live.pop(k).zakroy()
+        m = _live.get(conv)
+        if m is not None and (not m.zhiv() or m.otpechatok != otp):   # характер колонки поменялся — старый процесс не годится
+            _live.pop(conv).zakroy()
+            m = None
+        if m is None:
+            while len(_live) >= LIVE_MAX:
+                _live.pop(min(_live, key=lambda x: _live[x].last)).zakroy()
+            m = _live[conv] = _ZhivoyMozg(instructions)
+        return m
+
+
+def mozg_progrey(instructions="", conv="progrev"):
+    """Поднять процесс заранее (колонка зовёт это, услышав имя), чтобы первый вопрос не ждал запуска."""
+    try:
+        _mozg(re.sub(r"[^A-Za-z0-9_-]", "", conv or "progrev")[:64] or "progrev", instructions)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ask_agent(question, conversation="", instructions="", run=None):
     """Вопрос колонки агенту Claude Code в папке базы. Один разговор колонки = одна сессия Claude (агент помнит контекст)."""
     question = (question or "").strip()
@@ -1254,41 +1378,52 @@ def ask_agent(question, conversation="", instructions="", run=None):
         except Exception:  # noqa: BLE001
             state = {}
         sid = state.get(conv) if conv else None
-        W, C = A.WORKDIR, A.CACHE
-        cmd = [CLAUDE_BIN, "-p", question, "--output-format", "json", "--model", AGENT_MODEL, "--effort", AGENT_EFFORT,
-               "--permission-mode", "default", "--append-system-prompt", VOICE_SYS + ("\n\n" + instructions if instructions else ""),
-               "--allowedTools", f"Read(/{W}/**)", f"Edit(/{W}/**)", f"Read(/{C}/**)", "Glob", "Grep", "WebSearch", "WebFetch"]
-        cmd += [f"Read(/{DOCTOR_DATA}/{n})" for n in DOCTOR_READ]
-        cmd += ["--disallowedTools", f"Edit(/{W}/CLAUDE.md)", f"Edit(/{W}/AGENTS.md)", f"Edit(/{W}/**/AGENTS.md)",
-                f"Edit(/{W}/.машина.md)", f"Edit(/{W}/.stignore)"]
+        W = A.WORKDIR
         rules_before = _rules_snapshot()
         try:
-            cmd += [f"Bash({c})" for c in _pults().bash_commands()]
             before = _pults().snapshot()
         except Exception:  # noqa: BLE001
             before = None
-        if sid:
-            cmd += ["--resume", sid]
         env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
         t0 = time.time()
-        try:
-            p = (run or subprocess.run)(cmd, cwd=W, env=env, capture_output=True, text=True, timeout=150)
-        except subprocess.TimeoutExpired:
-            raise GuardError("Агент не успел ответить за 150 секунд.")
-        try:
-            d = json.loads(p.stdout)
-        except Exception:  # noqa: BLE001
-            raise GuardError("Агент не ответил: " + (p.stderr or p.stdout or "пусто")[-200:])
-        if d.get("is_error"):
-            raise GuardError("Агент вернул ошибку: " + str(d.get("result"))[:200])
-        if conv and d.get("session_id"):
-            state[conv] = d["session_id"]
+        answer, zhivoy, turns = None, False, None
+        if run is None and conv:                          # живой процесс: в тестах run подменён — там старый путь
+            try:
+                m = _mozg(conv, instructions)
+                answer, turns, ttft = m.sprosi(question, 150)
+                zhivoy, answer = True, (answer or "").strip()
+                if m.sid:
+                    state[conv] = m.sid
+            except Exception as e:                        # упал, завис, ошибка — закрываем и идём старым путём
+                calllog(op="ask_agent_live_fail", conv=conv, detail=str(e)[:150])
+                with _live_lock:
+                    mertvyy = _live.pop(conv, None)
+                if mertvyy is not None:
+                    mertvyy.zakroy()
+                answer, sid = None, state.get(conv) if conv else None
+        if answer is None:
+            cmd = _agent_cmd(instructions, question=question, sid=sid)
+            try:
+                p = (run or subprocess.run)(cmd, cwd=W, env=env, capture_output=True, text=True, timeout=150)
+            except subprocess.TimeoutExpired:
+                raise GuardError("Агент не успел ответить за 150 секунд.")
+            try:
+                d = json.loads(p.stdout)
+            except Exception:  # noqa: BLE001
+                raise GuardError("Агент не ответил: " + (p.stderr or p.stdout or "пусто")[-200:])
+            if d.get("is_error"):
+                raise GuardError("Агент вернул ошибку: " + str(d.get("result"))[:200])
+            if conv and d.get("session_id"):
+                state[conv] = d["session_id"]
+            answer, turns, ttft = (d.get("result") or "").strip(), d.get("num_turns"), None
+        if conv and state.get(conv):
             if len(state) > 200:                          # старые разговоры не копим
                 state = dict(list(state.items())[-100:])
             os.makedirs(LOG_DIR, exist_ok=True)
             atomic_write(AGENT_STATE, json.dumps(state, ensure_ascii=False))
-        calllog(op="ask_agent", conv=conv, seconds=round(time.time() - t0, 1), turns=d.get("num_turns"))
-        answer = (d.get("result") or "").strip() or "Агент ответил пусто."
+        calllog(op="ask_agent", conv=conv, seconds=round(time.time() - t0, 1), turns=turns,
+                live=zhivoy, ttft=ttft)
+        answer = answer or "Агент ответил пусто."
         try:
             after = _rules_snapshot()
             for f in sorted(set(rules_before) | set(after)):

@@ -202,6 +202,16 @@ def build(auth=None):
             raise ToolError("Эта команда — только для колонки.")
         return await call("clodex_ask_agent", question, question[:60], lambda: T.ask_agent(question, conversation, instructions))
 
+    @mcp.tool(name="clodex_brain_warm")
+    async def clodex_brain_warm(conversation: Annotated[str, Field(description="Тот же идентификатор разговора, с которым потом придёт вопрос")] = "",
+                                instructions: Annotated[str, Field(description="Те же правила колонки, что пойдут с вопросом")] = "") -> str:
+        """Только для голосовой колонки __ИМЯ_Р__: услышав своё имя, заранее поднять агента на сервере, пока __ИМЯ__ договаривает фразу. Запросов к модели не делает — лимит подписки не тратит."""
+        tok = get_access_token()
+        if not tok or (getattr(tok, "claims", None) or {}).get("client") != "speaker":
+            raise ToolError("Эта команда — только для колонки.")
+        return await call("clodex_brain_warm", "прогрев", conversation[:60],
+                          lambda: "Агент поднимается." if T.mozg_progrey(instructions, conversation) else "Поднять не вышло.")
+
     @mcp.tool(name="clodex_write")
     async def clodex_write(question: Q, path: Annotated[str, Field(description="Путь от корня Claude_AI; папка должна быть внутри 01_–06_")],
                            content: Annotated[str, Field(description="Полный текст файла")],
