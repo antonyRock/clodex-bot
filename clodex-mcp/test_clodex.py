@@ -464,7 +464,7 @@ class TestAskAgent(Base):
         """Служба перезапустилась посреди разговора — процесс поднимается с его памятью, новый разговор — с чистого листа."""
         os.makedirs(os.path.dirname(T.AGENT_STATE), exist_ok=True)
         with open(T.AGENT_STATE, "w", encoding="utf-8") as f:
-            json.dump({"kolonka-7": "sid-7"}, f)
+            json.dump({"kolonka-7": {"sid": "sid-7", "t": T.time.time() - 60}, "kolonka-9": {"sid": "sid-9", "t": T.time.time() - T.LIVE_TTL - 5}}, f)
         cmds, popen, live = [], T.subprocess.Popen, dict(T._live)
 
         class P:
@@ -483,12 +483,22 @@ class TestAskAgent(Base):
         try:
             T._mozg("kolonka-7", "")
             T._mozg("kolonka-8", "")
+            T._mozg("kolonka-9", "")                       # молчали дольше 15 минут — заново
         finally:
             T.subprocess.Popen = popen
             T._live.clear()
             T._live.update(live)
         self.assertEqual(cmds[0][-2:], ["--resume", "sid-7"])
         self.assertNotIn("--resume", cmds[1])
+        self.assertNotIn("--resume", cmds[2])
+
+    def test_chuzhie_chaty_zakryty(self):
+        cmd = T._agent_cmd("", question="q")
+        zapret, mozhno = cmd[cmd.index("--disallowedTools"):], cmd[cmd.index("--allowedTools"):cmd.index("--disallowedTools")]
+        for p in ("//root/.claude/projects/**/*.jsonl", "//root/.codex/**", "//root/.syncthing-trash/**"):
+            self.assertIn(f"Read({p})", zapret)
+            self.assertNotIn(f"Read({p})", mozhno)
+        self.assertFalse([p for p in T.VOICE_DENY if T.TALKS.startswith(p.split("*")[0])])        # свои разговоры открыты
 
 
 class TestServer(Base):
